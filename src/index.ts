@@ -96,9 +96,12 @@ client.once(Events.ClientReady, async (c) => {
   node = n;
   const host = buildHost(n);
 
-  n.on('ready', () => {
-    log('AnyaWave: session ready');
-    for (const p of players.values()) void p.resync();
+  n.on('ready', (m: { resumed?: boolean }) => {
+    log(`AnyaWave: session ready${m.resumed ? ' (resumed)' : ''}`);
+    for (const p of players.values()) void p.resync(!!m.resumed);
+    void n.v5Index()
+      .then((v) => log(`AnyaWave API ${v.api} (${v.stability}): ${v.features.join(', ')}`))
+      .catch((e: unknown) => log(`AnyaWave has no API v5 (${errMsg(e)}). Deploy the New-Update branch of anyawave-native.`));
   });
   n.on('disconnected', (code: number, reason: string) => {
     log(`AnyaWave: connection lost (code ${code} ${reason}). Reconnecting automatically; playback resumes when it is back.`);

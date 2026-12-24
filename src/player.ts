@@ -1,29 +1,24 @@
 import { config } from './config';
-import type { AnyaWaveNode, NodeEvent, PlayerState, Track, UpdatePlayerBody } from './node';
-import { errMsg, shuffleInPlace } from './util';
+import { NodeError, type AnyaWaveNode, type NodeEvent, type PlayerState, type PlayerView, type QueueView, type RepeatMode, type Snapshot, type Track, type UpdatePlayerBody } from './node';
+import { errMsg } from './util';
 
-export type LoopMode = 'off' | 'track' | 'queue';
+export type LoopMode = RepeatMode;
 export type FadeMode = 'smart' | 'fixed' | 'off';
 
-/** One place in the queue. `uid` travels through AnyaWave inside `userData`, so every event says exactly which entry it is about. */
+/** a track with what travels in its userData: who asked, and an id that tells two copies apart */
 export interface Entry {
-  uid: number;
+  uid: string;
   track: Track;
   requesterId: string;
 }
 
 let uidCounter = 0;
 export function makeEntry(track: Track, requesterId: string): Entry {
-  return { uid: ++uidCounter, track, requesterId };
+  return { uid: `${Date.now().toString(36)}-${++uidCounter}`, track, requesterId };
 }
 
-function cloneEntry(e: Entry): Entry {
-  return { uid: ++uidCounter, track: e.track, requesterId: e.requesterId };
-}
-
-export function uidOf(t: Track | undefined): number | null {
-  const v = t?.userData?.uid;
-  return typeof v === 'number' ? v : null;
+function entryOf(t: Track): Entry {
+  return { uid: String(t.userData?.uid ?? t.encoded), track: t, requesterId: String(t.userData?.by ?? '') };
 }
 
 /** what the player needs from the rest of the bot */
@@ -41,17 +36,13 @@ interface Waiter {
   fail: (e: Error) => void;
 }
 
-const HISTORY_MAX = 25;
-const HANDOFF_GRACE_MS = 1500;
 const RECONNECT_CODES_GIVE_UP_PER_MINUTE = 3;
+const SNAPSHOT_EVERY_MS = 15_000;
 
 /**
- * Everything for one server: queue, loop, voice hand-shake with Discord and the AnyaWave player.
- *
- * Gapless / crossfade: after every track start the bot tells AnyaWave which track comes next (`nextTrack`).
- * AnyaWave then opens it early and, when the current one ends, switches (or crossfades) by itself:
- * TrackEndEvent(finished) is directly followed by TrackStartEvent(next). If that Start does not come,
- * the bot starts the next track itself after a short grace time.
+ * One server. The queue, repeat, history, gapless hand-over and crossfade all live in AnyaWave (API v5);
+ * this class keeps a mirror for the messages, does the Discord voice hand-shake and keeps a snapshot
+ * so the player can be restored after AnyaWave restarts.
  */
 export class GuildPlayer {
   queue: Entry[] = [];
@@ -65,13 +56,14 @@ export class GuildPlayer {
     durationMs: config.defaultCrossfadeMs,
     mode: config.defaultCrossfadeMs > 0 ? 'smart' : 'off',
   };
+  sleep: PlayerView['sleep'] = null;
+  revision = '';
   textChannelId: string | null = null;
   voiceChannelId: string | null = null;
   ping = -1;
   wsConnected = false;
   destroyed = false;
 
-  // voice hand-shake
   private sessionId: string | null = null;
   private vToken: string | null = null;
   private vEndpoint: string | null = null;
@@ -81,18 +73,14 @@ export class GuildPlayer {
   private reconnecting = false;
   private reconnectTimes: number[] = [];
 
-  // playback bookkeeping
-  private queuedNextUid: number | null = null;
-  private loopCache: { srcUid: number; entry: Entry } | null = null;
-  private lastAnnouncedEncoded: string | null = null;
-  private errors = new Map<number, string>();
+  private announcedUid: string | null = null;
   private posMs = 0;
   private posAt = Date.now();
-  private pendingStartPos = 0;
   private nodeDown = false;
+  private snapshot: Snapshot | null = null;
+  private snapshotAt = 0;
 
-  // timers
-  private handoffTimer: NodeJS.Timeout | null = null;
+  private endTimer: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private aloneTimer: NodeJS.Timeout | null = null;
   private alone = false;
@@ -164,20 +152,15 @@ export class GuildPlayer {
     const key = `${voice.sessionId}|${voice.token}|${voice.endpoint}|${voice.channelId}`;
     if (key === this.sentVoiceKey) return;
     this.sentVoiceKey = key;
-    this.host.node
-      .updatePlayer(this.guildId, { voice, volume: this.volume, filters: this.filters, crossfade: this.crossfade })
+    this.patch({ voice, volume: this.volume, filters: this.filters, crossfade: this.crossfade })
       .then(() => {
         this.voiceReady = true;
-        const ws = this.waiters;
-        this.waiters = [];
-        ws.forEach((w) => w.ok());
+        this.waiters.splice(0).forEach((w) => w.ok());
       })
       .catch((e: unknown) => {
         this.sentVoiceKey = '';
         this.host.log(`[${this.guildId}] voice update failed: ${errMsg(e)}`);
-        const ws = this.waiters;
-        this.waiters = [];
-        ws.forEach((w) => w.fail(new Error(`AnyaWave refused the voice connection: ${errMsg(e)}`)));
+        this.waiters.splice(0).forEach((w) => w.fail(new Error(`AnyaWave refused the voice connection: ${errMsg(e)}`)));
       });
   }
 
@@ -201,112 +184,171 @@ export class GuildPlayer {
     }, 800);
   }
 
-  // ================================================================ queue API
-  /** add tracks; starts playing when idle. Returns the 1-based queue position of the first added track (0 = started now). */
-  async add(entries: Entry[], where: 'end' | 'next' = 'end'): Promise<number> {
-    this.cancelIdle();
-    const wasIdle = !this.current;
-    if (where === 'next') this.queue.unshift(...entries);
-    else this.queue.push(...entries);
-    const firstUid = entries[0]?.uid;
-    if (wasIdle) {
-      await this.advance('start');
-      return 0;
-    }
-    await this.syncNext();
-    return this.queue.findIndex((e) => e.uid === firstUid) + 1;
+  // ================================================================ mirror of the server state
+  private apply(v: PlayerView): void {
+    this.current = v.track ? entryOf(v.track) : null;
+    this.paused = v.paused;
+    this.volume = v.volume;
+    this.filters = v.filters ?? {};
+    this.crossfade = v.crossfade;
+    this.sleep = v.sleep;
+    this.posMs = v.positionMs;
+    this.posAt = Date.now();
+    this.applyQueue(v.queue);
+    if (this.current) this.cancelIdle();
   }
 
-  async skip(): Promise<boolean> {
+  private applyQueue(q: QueueView): void {
+    this.queue = q.tracks.map(entryOf);
+    this.history = q.history.map(entryOf);
+    this.loop = q.repeat;
+    this.revision = q.revision;
+  }
+
+  async refresh(): Promise<void> {
+    this.apply(await this.host.node.player('GET', this.guildId));
+  }
+
+  private async patch(body: UpdatePlayerBody): Promise<void> {
+    this.apply(await this.host.node.player('PATCH', this.guildId, '', body));
+  }
+
+  private async act(body: Record<string, unknown>, key?: string): Promise<void> {
+    this.apply(await this.host.node.player('POST', this.guildId, '/actions', body, { key }));
+    this.saveSoon();
+  }
+
+  /** a queue edit; with `guard` it only happens if the queue is still the one we last saw */
+  private async edit(method: string, sub: string, body?: unknown, guard = false): Promise<void> {
+    try {
+      const q = await this.host.node.player<QueueView>(method, this.guildId, `/queue${sub}`, body, { revision: guard ? this.revision : undefined });
+      this.applyQueue(q);
+      this.saveSoon();
+    } catch (e) {
+      if (e instanceof NodeError && e.code === 'revision_mismatch') {
+        await this.refresh();
+        throw new Error('The queue just changed. Check /queue and try again.');
+      }
+      throw e;
+    }
+  }
+
+  private saveSoon(): void {
+    void this.saveSnapshot().catch((e: unknown) => this.host.log(`[${this.guildId}] snapshot failed: ${errMsg(e)}`));
+  }
+
+  async saveSnapshot(): Promise<Snapshot> {
+    this.snapshotAt = Date.now();
+    this.snapshot = await this.host.node.player<Snapshot>('GET', this.guildId, '/snapshot');
+    return this.snapshot;
+  }
+
+  async loadSnapshot(s: Snapshot): Promise<void> {
+    this.apply(await this.host.node.player('PUT', this.guildId, '/snapshot', s));
+    this.saveSoon();
+  }
+
+  // ================================================================ queue
+  /** add tracks; AnyaWave starts playing when idle. Returns the 1-based position of the first one (0 = started now). */
+  async add(entries: Entry[], where: 'end' | 'next' = 'end', key?: string): Promise<number> {
+    this.cancelIdle();
+    const wasIdle = !this.current;
+    const tracks = entries.map((e) => ({ encoded: e.track.encoded, userData: { uid: e.uid, by: e.requesterId } }));
+    const q = await this.host.node.player<QueueView>('POST', this.guildId, '/queue/items', { tracks, ...(where === 'next' ? { position: 0 } : {}) }, { key });
+    this.applyQueue(q);
+    await this.refresh();
+    this.saveSoon();
+    if (wasIdle && this.current?.uid === entries[0]?.uid) return 0;
+    return this.queue.findIndex((e) => e.uid === entries[0]?.uid) + 1;
+  }
+
+  async skip(key?: string): Promise<boolean> {
     if (!this.current) return false;
-    return this.advance('skip');
+    await this.act({ type: 'skip' }, key);
+    return true;
+  }
+
+  async previous(key?: string): Promise<boolean> {
+    try {
+      await this.act({ type: 'previous' }, key);
+      return true;
+    } catch (e) {
+      if (!(e instanceof NodeError) || e.status !== 409) throw e;
+      if (!this.current || this.current.track.info.isStream) return false;
+      await this.seek(0);
+      return true;
+    }
   }
 
   async skipTo(index1: number): Promise<boolean> {
-    if (index1 < 1 || index1 > this.queue.length) return false;
-    this.queue.splice(0, index1 - 1);
-    return this.advance('skip');
-  }
-
-  async previous(): Promise<boolean> {
-    const prev = this.history.pop();
-    if (!prev) {
-      if (this.current) {
-        await this.seek(0);
-        return true;
-      }
-      return false;
-    }
-    this.clearHandoffTimer();
-    if (this.current) this.queue.unshift(this.current);
-    this.loopCache = null;
-    await this.sendTrack(cloneEntry(prev));
+    await this.refresh();
+    if (!this.current || index1 < 1 || index1 > this.queue.length) return false;
+    this.apply(await this.host.node.player('POST', this.guildId, '/queue/jump', { index: index1 - 1 }, { revision: this.revision }));
+    this.saveSoon();
     return true;
   }
 
   async stop(): Promise<void> {
-    this.queue = [];
-    this.clearHandoffTimer();
-    this.current = null;
-    this.queuedNextUid = null;
-    this.loopCache = null;
-    this.lastAnnouncedEncoded = null;
-    await this.host.node.updatePlayer(this.guildId, { track: { encoded: null }, nextTrack: null });
+    await this.edit('DELETE', '');
+    await this.act({ type: 'stop' });
+    this.announcedUid = null;
     this.startIdle();
   }
 
-  async shuffle(): Promise<void> {
-    shuffleInPlace(this.queue);
-    await this.syncNext();
+  async remove(index1: number): Promise<Entry | null> {
+    await this.refresh();
+    const e = this.queue[index1 - 1];
+    if (!e) return null;
+    await this.edit('DELETE', `/items/${index1 - 1}`, undefined, true);
+    return e;
   }
 
-  async remove(index1: number): Promise<Entry | null> {
-    if (index1 < 1 || index1 > this.queue.length) return null;
-    const [e] = this.queue.splice(index1 - 1, 1);
-    await this.syncNext();
-    return e ?? null;
+  async move(from1: number, to1: number): Promise<boolean> {
+    await this.refresh();
+    if (!this.queue[from1 - 1] || !this.queue[to1 - 1]) return false;
+    await this.edit('POST', '/move', { from: from1 - 1, to: to1 - 1 }, true);
+    return true;
   }
 
   async clear(): Promise<number> {
+    await this.refresh();
     const n = this.queue.length;
-    this.queue = [];
-    await this.syncNext();
+    await this.edit('DELETE', '');
     return n;
   }
 
-  async setLoop(mode: LoopMode): Promise<void> {
-    this.loop = mode;
-    this.loopCache = null;
-    await this.syncNext();
+  shuffle(): Promise<void> { return this.edit('POST', '/shuffle'); }
+  undo(): Promise<void> { return this.edit('POST', '/undo'); }
+  dedupe(): Promise<void> { return this.edit('POST', '/dedupe'); }
+  fair(): Promise<void> { return this.edit('POST', '/fair', { by: 'by' }); }
+  setLoop(mode: LoopMode): Promise<void> { return this.edit('PATCH', '', { repeat: mode }); }
+
+  timeline(): Promise<{ items: { index: number; startsInMs: number | null }[]; endsInMs: number | null }> {
+    return this.host.node.player('GET', this.guildId, '/queue/timeline');
   }
 
-  // ================================================================ AnyaWave controls
+  async setSleep(afterMs: number | null, action: 'pause' | 'stop' = 'pause'): Promise<void> {
+    if (afterMs === null) await this.host.node.player('DELETE', this.guildId, '/sleep');
+    else await this.host.node.player('PUT', this.guildId, '/sleep', { afterMs, action });
+    await this.refresh();
+  }
+
+  // ================================================================ player controls
   async setPaused(paused: boolean): Promise<void> {
-    this.posMs = this.position();
-    this.posAt = Date.now();
-    this.paused = paused;
-    await this.host.node.updatePlayer(this.guildId, { paused });
+    await this.act({ type: paused ? 'pause' : 'resume' });
   }
 
   async seek(ms: number): Promise<void> {
-    this.posMs = ms;
+    await this.act({ type: 'seek', positionMs: Math.max(0, Math.floor(ms)) });
+    this.posMs = ms; // the server applies the seek a moment after it answers
     this.posAt = Date.now();
-    await this.host.node.updatePlayer(this.guildId, { position: Math.max(0, Math.floor(ms)) });
   }
 
-  async setVolume(volume: number): Promise<void> {
-    this.volume = volume;
-    await this.host.node.updatePlayer(this.guildId, { volume });
-  }
+  setVolume(volume: number): Promise<void> { return this.patch({ volume }); }
+  setFilters(filters: Record<string, unknown>): Promise<void> { return this.patch({ filters }); }
 
-  async setFilters(filters: Record<string, unknown>): Promise<void> {
-    this.filters = filters;
-    await this.host.node.updatePlayer(this.guildId, { filters });
-  }
-
-  async setCrossfade(durationMs: number, mode: FadeMode): Promise<void> {
-    this.crossfade = durationMs <= 0 || mode === 'off' ? { durationMs: 0, mode: 'off' } : { durationMs, mode };
-    await this.host.node.updatePlayer(this.guildId, { crossfade: this.crossfade });
+  setCrossfade(durationMs: number, mode: FadeMode): Promise<void> {
+    return this.patch({ crossfade: durationMs <= 0 || mode === 'off' ? { durationMs: 0, mode: 'off' } : { durationMs, mode } });
   }
 
   position(): number {
@@ -317,188 +359,47 @@ export class GuildPlayer {
     return Math.max(0, info.length > 0 && !info.isStream ? Math.min(p, info.length) : p);
   }
 
-  // ================================================================ advancing and the next-track hand-off
-  private pushHistory(e: Entry): void {
-    this.history.push(e);
-    if (this.history.length > HISTORY_MAX) this.history.shift();
-  }
-
-  private userData(e: Entry): Record<string, unknown> {
-    return { uid: e.uid, by: e.requesterId };
-  }
-
-  private loopClone(src: Entry): Entry {
-    if (this.loopCache?.srcUid === src.uid) return this.loopCache.entry;
-    const entry = cloneEntry(src);
-    this.loopCache = { srcUid: src.uid, entry };
-    return entry;
-  }
-
-  /** the entry AnyaWave should play after the current one */
-  private peekNext(): Entry | null {
-    if (!this.current) return null;
-    if (this.loop === 'track') return this.loopClone(this.current);
-    const head = this.queue[0];
-    if (head) return head;
-    if (this.loop === 'queue') return this.loopClone(this.current);
-    return null;
-  }
-
-  /** make AnyaWave's `nextTrack` match what we would play next */
-  async syncNext(force = false): Promise<void> {
-    if (!this.current || this.destroyed) return;
-    const want = this.peekNext();
-    const wantUid = want?.uid ?? null;
-    if (!force && wantUid === this.queuedNextUid) return;
-    this.queuedNextUid = wantUid;
-    try {
-      await this.host.node.updatePlayer(this.guildId, {
-        nextTrack: want ? { encoded: want.track.encoded, userData: this.userData(want) } : null,
-      });
-    } catch (e) {
-      this.queuedNextUid = null;
-      this.host.log(`[${this.guildId}] could not queue next track: ${errMsg(e)}`);
-    }
-  }
-
-  private async sendTrack(e: Entry, positionMs = 0): Promise<void> {
-    this.current = e;
-    this.queuedNextUid = null;
-    this.paused = false;
-    this.autoPaused = false;
-    this.posMs = positionMs;
-    this.posAt = Date.now();
-    this.pendingStartPos = positionMs;
-    await this.host.node.updatePlayer(this.guildId, {
-      track: { encoded: e.track.encoded, userData: this.userData(e) },
-      position: positionMs,
-      paused: false,
-    });
-  }
-
-  /** move on to the next track by our own command (skip, or the server could not hand over by itself) */
-  private async advance(reason: 'start' | 'skip' | 'end' | 'failed'): Promise<boolean> {
-    this.clearHandoffTimer();
-    const leaving = this.current;
-    let next: Entry | null = null;
-    if (leaving && reason !== 'start') {
-      if (reason !== 'failed' && this.loop !== 'track') this.pushHistory(leaving);
-      if (reason === 'end' && this.loop === 'track') next = this.loopClone(leaving);
-      else if (reason !== 'failed' && this.loop === 'queue') this.queue.push(cloneEntry(leaving));
-    }
-    if (!next) next = this.queue.shift() ?? null;
-    this.loopCache = null;
-
-    if (next) {
-      await this.sendTrack(next);
-      return true;
-    }
-    this.current = null;
-    this.queuedNextUid = null;
-    this.lastAnnouncedEncoded = null;
-    if (reason === 'skip') await this.host.node.updatePlayer(this.guildId, { track: { encoded: null } }).catch(() => undefined);
-    this.host.say(this.textChannelId, '✅ The queue is finished.');
-    this.startIdle();
-    return false;
-  }
-
-  /** the server switched to the queued track by itself */
-  private handoff(uid: number): void {
-    this.clearHandoffTimer();
-    const leaving = this.current;
-    let entry: Entry | null = null;
-    let wasLoopClone = false;
-    if (this.queue[0]?.uid === uid) {
-      entry = this.queue.shift() ?? null;
-    } else if (this.loopCache?.entry.uid === uid) {
-      entry = this.loopCache.entry;
-      wasLoopClone = true;
-    }
-    if (!entry) return;
-    if (leaving) {
-      if (this.loop !== 'track') this.pushHistory(leaving);
-      if (this.loop === 'queue' && !wasLoopClone) this.queue.push(cloneEntry(leaving));
-    }
-    this.loopCache = null;
-    this.current = entry;
-    this.queuedNextUid = null;
-    this.pendingStartPos = 0;
-    this.confirmStart();
-  }
-
-  private confirmStart(): void {
-    const cur = this.current;
-    if (!cur) return;
-    this.posMs = this.pendingStartPos;
-    this.posAt = Date.now();
-    this.pendingStartPos = 0;
-    if (cur.track.encoded !== this.lastAnnouncedEncoded) {
-      this.lastAnnouncedEncoded = cur.track.encoded;
-      this.host.announce(this);
-    }
-    void this.syncNext(true);
-  }
-
   // ================================================================ events from AnyaWave
   onNodeEvent(ev: NodeEvent): void {
+    const fail = (e: unknown) => this.host.log(`[${this.guildId}] ${ev.type}: ${errMsg(e)}`);
     switch (ev.type) {
-      case 'TrackStartEvent': {
-        const uid = uidOf(ev.track);
-        if (uid === null) return;
+      case 'TrackStartEvent':
         this.cancelIdle();
-        if (this.current?.uid === uid) this.confirmStart();
-        else if (this.queuedNextUid !== null && uid === this.queuedNextUid) this.handoff(uid);
+        void this.refresh().then(() => {
+          this.saveSoon();
+          if (this.current && this.current.uid !== this.announcedUid) {
+            this.announcedUid = this.current.uid;
+            this.host.announce(this);
+          }
+        }).catch(fail);
         break;
-      }
       case 'TrackEndEvent':
-        this.onTrackEnd(uidOf(ev.track), ev.reason);
+        if (ev.reason !== 'replaced' && ev.reason !== 'cleanup') this.checkFinished(ev.reason !== 'stopped');
         break;
       case 'TrackExceptionEvent':
-        this.onTrackException(uidOf(ev.track), ev.exception.message ?? ev.exception.cause ?? 'unknown error', ev.track);
+        this.host.say(this.textChannelId, `❌ Could not play **${ev.track.info?.title ?? 'a song'}**: ${ev.exception.message ?? ev.exception.cause}`);
+        break;
+      case 'TrackStuckEvent':
+        this.host.say(this.textChannelId, `⚠️ **${ev.track.info.title}** is stuck, skipping it.`);
+        void this.skip().catch(fail);
         break;
       case 'WebSocketClosedEvent':
         this.onVoiceClosed(ev.code, ev.reason);
         break;
-      default:
-        break;
     }
   }
 
-  private onTrackEnd(uid: number | null, reason: string): void {
-    if (uid === null || this.current?.uid !== uid) return;
-    if (reason === 'replaced' || reason === 'stopped' || reason === 'cleanup') return; // our own command
-    if (reason === 'loadFailed') {
-      const why = this.errors.get(uid) ?? 'unknown error';
-      this.errors.delete(uid);
-      this.host.say(this.textChannelId, `❌ Could not play **${this.current.track.info.title}**: ${why}`);
-      void this.advance('failed').catch((e: unknown) => this.host.log(`[${this.guildId}] advance failed: ${errMsg(e)}`));
-      return;
-    }
-    // finished: when a next track was queued, AnyaWave sends its TrackStartEvent right after this event
-    if (this.queuedNextUid !== null) {
-      this.clearHandoffTimer();
-      this.handoffTimer = setTimeout(() => {
-        this.handoffTimer = null;
-        if (this.current?.uid === uid) {
-          void this.advance('end').catch((e: unknown) => this.host.log(`[${this.guildId}] advance failed: ${errMsg(e)}`));
-        }
-      }, HANDOFF_GRACE_MS);
-    } else {
-      void this.advance('end').catch((e: unknown) => this.host.log(`[${this.guildId}] advance failed: ${errMsg(e)}`));
-    }
-  }
-
-  private onTrackException(uid: number | null, message: string, track: Track): void {
-    if (uid === null) return;
-    this.errors.set(uid, message);
-    if (this.queuedNextUid !== null && uid === this.queuedNextUid) {
-      // the next track could not be opened at hand-over time; the current one keeps playing
-      this.queue = this.queue.filter((e) => e.uid !== uid);
-      if (this.loopCache?.entry.uid === uid) this.loopCache = null;
-      this.queuedNextUid = null;
-      this.host.say(this.textChannelId, `⚠️ Skipping **${track.info?.title ?? 'the next song'}**: ${message}`);
-      void this.syncNext(true);
-    }
+  /** after a track ended: did the server have anything to follow it? */
+  private checkFinished(tell: boolean): void {
+    if (this.endTimer) clearTimeout(this.endTimer);
+    this.endTimer = setTimeout(() => {
+      void this.refresh().then(() => {
+        if (this.current || this.destroyed) return;
+        this.announcedUid = null;
+        if (tell) this.host.say(this.textChannelId, '✅ The queue is finished.');
+        this.startIdle();
+      }).catch((e: unknown) => this.host.log(`[${this.guildId}] state check failed: ${errMsg(e)}`));
+    }, 1500);
   }
 
   private onVoiceClosed(code: number, reason: string): void {
@@ -521,6 +422,7 @@ export class GuildPlayer {
     this.posAt = Date.now();
     this.ping = state.ping;
     this.wsConnected = state.connected;
+    if (this.current && Date.now() - this.snapshotAt > SNAPSHOT_EVERY_MS) this.saveSoon();
   }
 
   // ================================================================ AnyaWave went away / came back
@@ -531,27 +433,24 @@ export class GuildPlayer {
     this.nodeDown = true;
   }
 
-  /** a new AnyaWave session: rebuild the player from our own state and continue where it stopped */
-  async resync(): Promise<void> {
+  /** `resumed` = the server kept the session; otherwise the player is rebuilt from the last snapshot */
+  async resync(resumed: boolean): Promise<void> {
     if (this.destroyed) return;
+    const position = Math.floor(this.position());
     this.nodeDown = false;
-    this.queuedNextUid = null;
-    const voice = this.voiceBody();
-    if (!voice) return;
-    this.sentVoiceKey = `${voice.sessionId}|${voice.token}|${voice.endpoint}|${voice.channelId}`;
-    const body: UpdatePlayerBody = { voice, volume: this.volume, filters: this.filters, crossfade: this.crossfade, paused: this.paused };
-    if (this.current) {
-      // a live station cannot be resumed at a time: it simply tunes in again
-      const pos = this.current.track.info.isStream ? 0 : Math.floor(this.position());
-      this.pendingStartPos = pos;
-      this.posAt = Date.now();
-      body.track = { encoded: this.current.track.encoded, userData: this.userData(this.current) };
-      body.position = pos;
-    }
     try {
-      await this.host.node.updatePlayer(this.guildId, body);
+      if (resumed) return await this.refresh();
+      const voice = this.voiceBody();
+      if (!voice) return;
+      const saved = this.snapshot;
+      const live = this.current?.track.info.isStream;
+      this.sentVoiceKey = `${voice.sessionId}|${voice.token}|${voice.endpoint}|${voice.channelId}`;
+      await this.patch({ voice });
       this.voiceReady = true;
-      this.host.say(this.textChannelId, '🔄 AnyaWave came back. Continuing where it stopped.');
+      if (!saved) return;
+      const same = saved.current && saved.current.userData?.uid === this.announcedUid;
+      await this.loadSnapshot({ ...saved, positionMs: live ? 0 : same ? position : saved.positionMs });
+      this.host.say(this.textChannelId, '🔄 AnyaWave came back. Queue and song restored.');
     } catch (e) {
       this.sentVoiceKey = '';
       this.host.log(`[${this.guildId}] resync failed: ${errMsg(e)}`);
@@ -598,16 +497,11 @@ export class GuildPlayer {
     this.idleTimer = null;
   }
 
-  private clearHandoffTimer(): void {
-    if (this.handoffTimer) clearTimeout(this.handoffTimer);
-    this.handoffTimer = null;
-  }
-
   async destroy(leaveVoice = true): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
     this.cancelIdle();
-    this.clearHandoffTimer();
+    if (this.endTimer) clearTimeout(this.endTimer);
     if (this.aloneTimer) clearTimeout(this.aloneTimer);
     this.waiters.forEach((w) => w.fail(new Error('The player was closed.')));
     this.waiters = [];

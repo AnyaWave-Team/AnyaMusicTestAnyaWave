@@ -78,23 +78,57 @@ export interface PlayerUpdateMsg {
   state: PlayerState;
 }
 
-/** body of PATCH /v4/sessions/{sessionId}/players/{guildId} (Lavalink v4 + AnyaWave extras) */
+export type RepeatMode = 'off' | 'track' | 'queue';
+
+export interface QueueView {
+  tracks: Track[];
+  history: Track[];
+  repeat: RepeatMode;
+  revision: string;
+}
+
+export interface PlayerView {
+  guildId: string;
+  status: 'idle' | 'paused' | 'playing';
+  track: Track | null;
+  positionMs: number;
+  paused: boolean;
+  volume: number;
+  filters: Record<string, unknown>;
+  crossfade: { durationMs: number; mode: 'smart' | 'fixed' | 'off' };
+  voice: { connected: boolean; pingMs: number; endpoint: string | null; channelId: string | null };
+  queue: QueueView;
+  sleep: { remainingMs: number; action: 'pause' | 'stop' } | null;
+}
+
+/** what GET .../snapshot returns; sent back unchanged to restore a player */
+export interface Snapshot {
+  version: number;
+  current: { encoded: string; userData: Record<string, unknown> } | null;
+  positionMs: number;
+  queue: { encoded: string; userData: Record<string, unknown> }[];
+  repeat: RepeatMode;
+  volume: number;
+  paused: boolean;
+  filters: Record<string, unknown>;
+  crossfade: { durationMs: number; mode: string };
+}
+
+/** body of PATCH /v5/sessions/{sessionId}/players/{guildId}; unknown fields are refused */
 export interface UpdatePlayerBody {
-  track?: { encoded?: string | null; identifier?: string; userData?: Record<string, unknown> };
-  position?: number;
-  endTime?: number | null;
+  track?: { encoded?: string; query?: string; userData?: Record<string, unknown> };
+  positionMs?: number;
+  endTimeMs?: number;
   volume?: number;
   paused?: boolean;
   filters?: Record<string, unknown>;
-  voice?: { token: string; endpoint: string; sessionId: string; channelId?: string };
-  /** AnyaWave: crossfade + gapless hand-off */
+  voice?: { token: string; endpoint: string; sessionId: string; channelId: string };
   crossfade?: { durationMs: number; mode: 'smart' | 'fixed' | 'off' };
-  /** AnyaWave: the track that follows the current one (null clears it) */
-  nextTrack?: { encoded: string; userData?: Record<string, unknown> } | null;
+  noReplace?: boolean;
 }
 
 export class NodeError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code = '') {
     super(message);
     this.name = 'NodeError';
   }
@@ -102,16 +136,14 @@ export class NodeError extends Error {
 
 interface ErrorBody {
   message?: string;
-  error?: string;
+  error?: string | { code?: string; message?: string };
   trace?: string;
 }
 
 // ------------------------------------------------------------------ the node client
 /**
- * Minimal Lavalink v4 client (REST + WebSocket) with direct access to every AnyaWave extra.
- * Events: 'ready' (ReadyMsg), 'playerUpdate', 'stats', 'event', 'disconnected', 'warn'.
- * AnyaWave has no session resume yet: after a reconnect the session is new and all players are gone.
- * The bot rebuilds them from its own state (see GuildPlayer.resync).
+ * AnyaWave client: API v5 for tracks, players and the queue; the v4 WebSocket for the session and events
+ * (v5 has no socket of its own); a few v4 / extra endpoints for diagnostics.
  */
 export class AnyaWaveNode extends EventEmitter {
   sessionId: string | null = null;
@@ -121,13 +153,14 @@ export class AnyaWaveNode extends EventEmitter {
   private ws: WebSocket | null = null;
   private attempt = 0;
   private closing = false;
+  private resumeId: string | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
 
   constructor(
     readonly baseUrl: string,
     private readonly password: string,
     private readonly userId: string,
-    private readonly clientName = 'AnyaWave-TestBot/1.0',
+    private readonly clientName = 'AnyaWave-TestBot/2.0',
   ) {
     super();
   }
@@ -137,7 +170,12 @@ export class AnyaWaveNode extends EventEmitter {
     if (this.closing) return;
     const url = `${this.baseUrl.replace(/^http/i, 'ws')}/v4/websocket`;
     const ws = new WebSocket(url, {
-      headers: { Authorization: this.password, 'User-Id': this.userId, 'Client-Name': this.clientName },
+      headers: {
+        Authorization: this.password,
+        'User-Id': this.userId,
+        'Client-Name': this.clientName,
+        ...(this.resumeId ? { 'Session-Id': this.resumeId } : {}),
+      },
       handshakeTimeout: 15000,
     });
     this.ws = ws;
@@ -185,6 +223,10 @@ export class AnyaWaveNode extends EventEmitter {
     switch (msg.op) {
       case 'ready':
         this.sessionId = String(msg.sessionId ?? '');
+        this.resumeId = this.sessionId;
+        // keep the players alive for 60 s if only the connection drops
+        void this.json('PATCH', `/v4/sessions/${this.sessionId}`, { resuming: true, timeout: 60 })
+          .catch((e: Error) => this.emit('warn', `could not enable resume: ${e.message}`));
         this.emit('ready', msg);
         break;
       case 'playerUpdate':
@@ -209,8 +251,8 @@ export class AnyaWaveNode extends EventEmitter {
   }
 
   // ---------------------------------------------------------------- REST
-  private async request(method: string, path: string, body?: unknown, timeoutMs = 35000): Promise<string> {
-    const headers: Record<string, string> = { Authorization: this.password };
+  private async request(method: string, path: string, body?: unknown, timeoutMs = 35000, extra: Record<string, string> = {}): Promise<string> {
+    const headers: Record<string, string> = { Authorization: this.password, ...extra };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
@@ -221,19 +263,23 @@ export class AnyaWaveNode extends EventEmitter {
     const text = await res.text();
     if (!res.ok) {
       let msg = text.slice(0, 300);
+      let code = '';
       try {
         const j = JSON.parse(text) as ErrorBody;
-        msg = j.message ?? j.error ?? msg;
+        if (j.error && typeof j.error === 'object') {
+          code = j.error.code ?? '';
+          msg = j.error.message ?? msg;
+        } else msg = j.message ?? j.error ?? msg;
       } catch {
         /* plain text error */
       }
-      throw new NodeError(res.status, `HTTP ${res.status}: ${msg || res.statusText}`);
+      throw new NodeError(res.status, `HTTP ${res.status}: ${msg || res.statusText}`, code);
     }
     return text;
   }
 
-  private async json<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
-    const text = await this.request(method, path, body, timeoutMs);
+  private async json<T>(method: string, path: string, body?: unknown, timeoutMs?: number, extra?: Record<string, string>): Promise<T> {
+    const text = await this.request(method, path, body, timeoutMs, extra);
     return (text ? JSON.parse(text) : undefined) as T;
   }
 
@@ -242,30 +288,77 @@ export class AnyaWaveNode extends EventEmitter {
     return this.sessionId;
   }
 
-  loadTracks(identifier: string): Promise<LoadResult> {
-    return this.json<LoadResult>('GET', `/v4/loadtracks?identifier=${encodeURIComponent(identifier)}`);
+  // ---------------------------------------------------------------- API v5 (docs/api-v5.md in AnyaWave)
+  async loadTracks(identifier: string): Promise<LoadResult> {
+    try {
+      const r = await this.json<{ type: string; tracks: Track[]; playlist?: { name: string; selectedTrack: number } }>(
+        'GET', `/v5/tracks?query=${encodeURIComponent(identifier)}`);
+      if (r.type === 'track') return { loadType: 'track', data: r.tracks[0]! };
+      if (r.type === 'search') return { loadType: 'search', data: r.tracks };
+      if (r.type === 'playlist') return { loadType: 'playlist', data: { info: r.playlist!, pluginInfo: {}, tracks: r.tracks } };
+      return { loadType: 'empty', data: {} };
+    } catch (e) {
+      // v5 answers a failed lookup with 502
+      if (e instanceof NodeError && e.status === 502) return { loadType: 'error', data: { message: e.message, severity: 'common', cause: '' } };
+      throw e;
+    }
   }
 
-  decodeTrack(encoded: string): Promise<TrackInfo> {
-    return this.json<TrackInfo>('GET', `/v4/decodetrack?encodedTrack=${encodeURIComponent(encoded)}`);
+  private playerPath(guildId: string): string {
+    return `/v5/sessions/${this.requireSession()}/players/${guildId}`;
   }
 
-  updatePlayer(guildId: string, body: UpdatePlayerBody, noReplace = false): Promise<unknown> {
-    const sid = this.requireSession();
-    return this.json('PATCH', `/v4/sessions/${sid}/players/${guildId}${noReplace ? '?noReplace=true' : ''}`, body);
+  /** one v5 call on a player. `key` = Idempotency-Key, `revision` = If-Match */
+  async player<T = PlayerView>(method: string, guildId: string, sub = '', body?: unknown, opts: { key?: string; revision?: string } = {}): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (opts.key) headers['Idempotency-Key'] = opts.key;
+    if (opts.revision) headers['If-Match'] = `"${opts.revision}"`;
+    const run = () => this.json<T>(method, `${this.playerPath(guildId)}${sub}`, body, undefined, headers);
+    try {
+      return await run();
+    } catch (e) {
+      // with a key a repeat is harmless, so a lost answer is retried once
+      if (opts.key && !(e instanceof NodeError)) return run();
+      throw e;
+    }
   }
 
   async destroyPlayer(guildId: string): Promise<void> {
     if (!this.sessionId) return;
-    await this.request('DELETE', `/v4/sessions/${this.sessionId}/players/${guildId}`);
+    await this.request('DELETE', this.playerPath(guildId));
+  }
+
+  /** server-sent `player` events of one player; returns when the stream ends or `signal` aborts */
+  async watchPlayer(guildId: string, onPlayer: (v: PlayerView) => void, signal: AbortSignal): Promise<void> {
+    const res = await fetch(`${this.baseUrl}${this.playerPath(guildId)}/events`, { headers: { Authorization: this.password }, signal });
+    if (!res.ok || !res.body) throw new NodeError(res.status, `HTTP ${res.status}: cannot open the event stream`);
+    const decoder = new TextDecoder();
+    let buf = '';
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      buf += decoder.decode(chunk, { stream: true });
+      let end: number;
+      while ((end = buf.indexOf('\n\n')) >= 0) {
+        const data = buf.slice(0, end).split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+        buf = buf.slice(end + 2);
+        if (data) onPlayer(JSON.parse(data) as PlayerView);
+      }
+    }
+  }
+
+  v5Index(): Promise<{ api: string; stability: string; features: string[] }> {
+    return this.json('GET', '/v5');
+  }
+
+  v5Node(): Promise<Record<string, any>> {
+    return this.json('GET', '/v5/node');
+  }
+
+  v5Presets(): Promise<{ presets: { name: string }[] }> {
+    return this.json('GET', '/v5/presets');
   }
 
   info(): Promise<Record<string, any>> {
     return this.json('GET', '/v4/info');
-  }
-
-  restStats(): Promise<NodeStats> {
-    return this.json('GET', '/v4/stats');
   }
 
   version(): Promise<string> {

@@ -15,7 +15,7 @@ import {
   StringSelectMenuInteraction,
 } from 'discord.js';
 import { config, SOURCES, SourcePrefix } from './config';
-import type { AnyaWaveNode, Track } from './node';
+import type { AnyaWaveNode, Snapshot, Track } from './node';
 import { GuildPlayer, LoopMode, makeEntry } from './player';
 import { buildRadioIdentifier, CODECS, countryChoices, LANGUAGES, listChoices, TAGS } from './radio';
 import { antutuCommand, awCommand } from './antutu';
@@ -35,7 +35,7 @@ export interface Ctx {
 const sourceChoices = (Object.entries(SOURCES) as [SourcePrefix, string][]).map(([value, name]) => ({ name, value }));
 
 const PRESETS = [
-  'flat', 'bassboost', 'bassboost_extreme', 'treble', 'vocal', 'loudness', 'clarity', 'warm',
+  'flat', 'anya', 'bassboost', 'bassboost_extreme', 'treble', 'vocal', 'loudness', 'clarity', 'warm',
   'telephone', 'nightcore', 'slowed', 'vaporwave', 'chipmunk', 'deep', '8d', 'karaoke',
 ];
 
@@ -97,6 +97,30 @@ export const commandData = [
     .setDescription('Jump to a song in the queue')
     .addIntegerOption((o) => o.setName('position').setDescription('Queue position').setRequired(true).setMinValue(1)),
   new SlashCommandBuilder().setName('clear').setDescription('Clear the queue (keeps the current song)'),
+  new SlashCommandBuilder()
+    .setName('move')
+    .setDescription('Move a song inside the queue')
+    .addIntegerOption((o) => o.setName('from').setDescription('Current position').setRequired(true).setMinValue(1))
+    .addIntegerOption((o) => o.setName('to').setDescription('New position').setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder().setName('undo').setDescription('Undo the last queue edit (up to 5 steps)'),
+  new SlashCommandBuilder().setName('dedupe').setDescription('Remove songs that are queued twice'),
+  new SlashCommandBuilder().setName('fair').setDescription('Reorder the queue so requesters take turns'),
+  new SlashCommandBuilder().setName('timeline').setDescription('When each queued song will start'),
+  new SlashCommandBuilder()
+    .setName('sleep')
+    .setDescription('Sleep timer')
+    .addSubcommand((s) => s.setName('set').setDescription('Pause or stop later')
+      .addIntegerOption((o) => o.setName('minutes').setDescription('1-1440').setRequired(true).setMinValue(1).setMaxValue(1440))
+      .addStringOption((o) => o.setName('action').setDescription('What to do (default pause)')
+        .addChoices({ name: 'pause', value: 'pause' }, { name: 'stop', value: 'stop' })))
+    .addSubcommand((s) => s.setName('status').setDescription('Time left'))
+    .addSubcommand((s) => s.setName('cancel').setDescription('Cancel the timer')),
+  new SlashCommandBuilder()
+    .setName('snapshot')
+    .setDescription('Save or restore the whole player')
+    .addSubcommand((s) => s.setName('save').setDescription('Save song, position, queue and filters'))
+    .addSubcommand((s) => s.setName('load').setDescription('Restore the saved player')),
+  new SlashCommandBuilder().setName('live').setDescription('Now Playing card that updates live for 2 minutes'),
   new SlashCommandBuilder()
     .setName('crossfade')
     .setDescription('AnyaWave crossfade between songs')
@@ -165,6 +189,7 @@ export const commandData = [
     .addSubcommand((s) => s.setName('stats').setDescription('Players, memory, frames sent and stutter rate'))
     .addSubcommand((s) => s.setName('ping').setDescription('Latency to AnyaWave'))
     .addSubcommand((s) => s.setName('filters').setDescription('Filters and presets the server supports'))
+    .addSubcommand((s) => s.setName('presets').setDescription('Presets the server reports (API v5)'))
     .addSubcommand((s) => s.setName('probe').setDescription('Owner: decode speed test of the current song')
       .addIntegerOption((o) => o.setName('seconds').setDescription('1-60').setMinValue(1).setMaxValue(60)))
     .addSubcommand((s) => s.setName('sc').setDescription('Owner: SoundCloud diagnostics for a link')
@@ -361,7 +386,7 @@ const play: Handler = async (ctx, i) => {
   p.textChannelId = i.channelId;
   try {
     await p.join(vc.id);
-    const pos = await p.add(tracks.map((t) => makeEntry(t, i.user.id)), i.options.getBoolean('next') ? 'next' : 'end');
+    const pos = await p.add(tracks.map((t) => makeEntry(t, i.user.id)), i.options.getBoolean('next') ? 'next' : 'end', i.id);
     const first = tracks[0]!;
     const e = new EmbedBuilder().setColor(PURPLE);
     if (tracks.length > 1) {
@@ -446,12 +471,12 @@ const resume = simple(async (p) => {
   await p.setPaused(false);
   return '▶️ Resumed.';
 });
-const skip = simple(async (p) => {
+const skip = simple(async (p, i) => {
   const title = p.current?.track.info.title ?? 'the song';
-  await p.skip();
+  if (!(await p.skip(i.id))) return 'Nothing is playing.';
   return `⏭ Skipped **${mdLabel(title)}**.`;
 });
-const previous = simple(async (p) => ((await p.previous()) ? '⏮ Going back.' : 'There is no previous song.'));
+const previous = simple(async (p, i) => ((await p.previous(i.id)) ? '⏮ Going back.' : 'There is no previous song.'));
 const stop = simple(async (p) => {
   await p.stop();
   return '⏹ Stopped and cleared the queue.';
@@ -485,6 +510,69 @@ const remove = simple(async (p, i) => {
   return e ? `🗑 Removed ${trackLink(e.track)}.` : 'No song at that position.';
 });
 const skipto = simple(async (p, i) => ((await p.skipTo(i.options.getInteger('position', true))) ? '⏭ Jumped.' : 'No song at that position.'));
+
+const move = simple(async (p, i) => {
+  const ok = await p.move(i.options.getInteger('from', true), i.options.getInteger('to', true));
+  return ok ? '↕️ Moved.' : 'No song at that position.';
+});
+const undo = simple(async (p) => { await p.undo(); return `↩️ Undone. ${p.queue.length} songs in the queue.`; });
+const dedupe = simple(async (p) => { await p.dedupe(); return `🧹 ${p.queue.length} songs left.`; });
+const fair = simple(async (p) => { await p.fair(); return '⚖️ Requesters now take turns. `/undo` takes it back.'; });
+const sleepCmd = simple(async (p, i) => {
+  const sub = i.options.getSubcommand();
+  if (sub === 'set') await p.setSleep(i.options.getInteger('minutes', true) * 60_000, (i.options.getString('action') ?? 'pause') as 'pause' | 'stop');
+  else if (sub === 'cancel') await p.setSleep(null);
+  else await p.refresh();
+  return p.sleep ? `😴 ${p.sleep.action} in **${fmtTime(p.sleep.remainingMs)}**.` : 'No sleep timer.';
+});
+
+const timeline: Handler = async (ctx, i) => {
+  const p = i.guildId ? ctx.getPlayer(i.guildId) : undefined;
+  if (!p) {
+    await i.reply({ embeds: [errorEmbed('Nothing is playing here.')], flags: EPHEMERAL });
+    return;
+  }
+  await p.refresh();
+  const t = await p.timeline();
+  const at = (ms: number | null) => (ms === null ? 'unknown' : fmtTime(ms));
+  const lines = t.items.slice(0, 15).map((x) => `**${x.index + 1}.** in \`${at(x.startsInMs)}\` ${p.queue[x.index] ? trackLink(p.queue[x.index]!.track) : ''}`);
+  await i.reply({ embeds: [infoEmbed(`${lines.join('\n') || 'The queue is empty.'}\n\nQueue ends in \`${at(t.endsInMs)}\``)] });
+};
+
+/** saved players of /snapshot, per server (kept until the bot restarts) */
+const saved = new Map<string, Snapshot>();
+const snapshotCmd = simple(async (p, i) => {
+  if (i.options.getSubcommand() === 'save') {
+    const s = await p.saveSnapshot();
+    saved.set(p.guildId, s);
+    return `💾 Saved ${s.current ? 1 : 0} playing + ${s.queue.length} queued songs.`;
+  }
+  const s = saved.get(p.guildId);
+  if (!s) return 'Nothing saved yet: use `/snapshot save` first.';
+  await p.loadSnapshot(s);
+  return '📂 Restored.';
+});
+
+const live: Handler = async (ctx, i) => {
+  const p = i.guildId ? ctx.getPlayer(i.guildId) : undefined;
+  if (!p?.current) {
+    await i.reply({ embeds: [errorEmbed('Nothing is playing here.')], flags: EPHEMERAL });
+    return;
+  }
+  await i.reply({ embeds: [nowPlayingEmbed(p)] });
+  const stop = AbortSignal.timeout(120_000);
+  let last = Date.now();
+  try {
+    await ctx.node.watchPlayer(p.guildId, () => {
+      // the player mirror is kept fresh by the bot's own events; edits are limited for Discord
+      if (Date.now() - last < 4000) return;
+      last = Date.now();
+      void p.refresh().then(() => i.editReply({ embeds: [nowPlayingEmbed(p)] })).catch(() => undefined);
+    }, stop);
+  } catch (e) {
+    if (!stop.aborted) await i.followUp({ embeds: [errorEmbed(errMsg(e))], flags: EPHEMERAL });
+  }
+};
 
 const leave: Handler = async (ctx, i) => {
   const p = await controlledPlayer(ctx, i);
@@ -694,24 +782,27 @@ const nodeCmd: Handler = async (ctx, i) => {
         );
       await i.editReply({ embeds: [e] });
     } else if (sub === 'stats') {
-      const s = await ctx.node.restStats();
-      const fs = s.frameStats;
-      const total = fs ? fs.sent + fs.deficit : 0;
-      const stutter = fs && total > 0 ? ((fs.deficit / total) * 100).toFixed(3) : '0';
+      const s = await ctx.node.v5Node();
+      const f = s.frames as { sent: number; nulled: number; deficit: number; frameMs: number };
+      const total = f.sent + f.deficit;
+      const stutter = total > 0 ? ((f.deficit / total) * 100).toFixed(3) : '0';
       const hifi = s.hifi as { active: number; max: number } | undefined;
       const e = new EmbedBuilder().setColor(PURPLE).setTitle('AnyaWave stats')
         .addFields(
           { name: 'Players', value: `${s.players} (${s.playingPlayers} playing)`, inline: true },
-          { name: 'Uptime', value: fmtDuration(s.uptime), inline: true },
+          { name: 'Uptime', value: fmtDuration(s.uptimeMs), inline: true },
           { name: 'Memory', value: `${(s.memory.used / 1048576).toFixed(0)} MB`, inline: true },
           { name: 'CPU cores', value: String(s.cpu.cores), inline: true },
-          { name: 'Frames sent', value: String(fs?.sent ?? 0), inline: true },
-          { name: 'Silence frames', value: String(fs?.nulled ?? 0), inline: true },
-          { name: 'Underruns (stutter)', value: `${fs?.deficit ?? 0} (${stutter}%)`, inline: true },
+          { name: 'Frames sent', value: String(f.sent), inline: true },
+          { name: 'Silence frames', value: String(f.nulled), inline: true },
+          { name: 'Underruns (stutter)', value: `${f.deficit} (${stutter}%)`, inline: true },
           { name: 'Hi-fi streams', value: hifi ? `${hifi.active}/${hifi.max}` : 'n/a', inline: true },
         )
-        .setFooter({ text: 'Underruns = 20 ms frames that were not ready in time. Lower is better.' });
+        .setFooter({ text: `Underruns = ${f.frameMs} ms frames that were not ready in time. Lower is better.` });
       await i.editReply({ embeds: [e] });
+    } else if (sub === 'presets') {
+      const r = await ctx.node.v5Presets();
+      await i.editReply({ embeds: [infoEmbed(`Presets: ${r.presets.map((x) => `\`${x.name}\``).join(', ')}`)] });
     } else if (sub === 'ping') {
       const t0 = Date.now();
       const health = await ctx.node.ping();
@@ -871,9 +962,10 @@ const help: Handler = async (_ctx, i) => {
     .setDescription('A bot made to test every AnyaWave feature.')
     .addFields(
       { name: 'Play', value: '`/play` takes Spotify, Apple Music, Deezer, Tidal, YouTube and SoundCloud links (tracks, albums, playlists) or search text. `/search` lets you pick.' },
-      { name: 'Search sources', value: 'SoundCloud `scsearch`, YouTube `ytsearch`, Apple Music `amsearch`, Deezer `dzsearch`, Tidal `tidalsearch`. Spotify has no text search on AnyaWave: paste a Spotify link.' },
+      { name: 'Search sources', value: 'SoundCloud `scsearch`, YouTube `ytsearch`, Apple Music `amsearch`, Deezer `dzsearch`, Tidal `tidalsearch`. Spotify `spsearch`, Audius, Bandcamp, QQ Music, JOOX, Mixcloud. Amazon Music: links only.' },
       { name: 'Radio', value: '`/radio play` tunes in to the most popular matching live station, `/radio search` lets you pick. Filter by country (Thai names work too), tag, language, format and bitrate. 50,000+ stations from Radio Browser, no DRM.' },
       { name: 'Queue', value: '`/queue` `/skip` `/previous` `/skipto` `/remove` `/clear` `/shuffle` `/loop` `/stop` `/leave`' },
+      { name: 'API v5', value: '`/move` `/undo` `/dedupe` `/fair` `/timeline` `/sleep` `/snapshot` `/live` `/node presets`' },
       { name: 'Player', value: '`/nowplaying` (with buttons) `/pause` `/resume` `/seek` `/volume`' },
       { name: 'AnyaWave', value: '`/crossfade` (gapless + crossfade) `/filters` (presets, EQ, timescale, reverb, 8D, ...) `/node` (info, stats, ping, probe) `/hifi`' },
       { name: 'Benchmark', value: 'Owner only: `/aw antutu` runs the AnyaWave Antutu test (up to 100,000 real rooms, 30 minutes) with a live card, `/aw status` `/aw stop` `/aw report`.' },
@@ -884,7 +976,7 @@ const help: Handler = async (_ctx, i) => {
 
 const handlers: Record<string, Handler> = {
   play, search, nowplaying, pause, resume, skip, previous, stop, leave, queue, seek, volume, loop, shuffle,
-  remove, skipto, clear, crossfade, filters: filtersCmd, node: nodeCmd, hifi: hifiCmd, radio, aw: awCommand, help,
+  remove, skipto, clear, move, undo, dedupe, fair, timeline, sleep: sleepCmd, snapshot: snapshotCmd, live, crossfade, filters: filtersCmd, node: nodeCmd, hifi: hifiCmd, radio, aw: awCommand, help,
 };
 
 export async function handleCommand(ctx: Ctx, i: ChatInputCommandInteraction): Promise<void> {
@@ -930,7 +1022,7 @@ export async function handleComponent(ctx: Ctx, i: ButtonInteraction | StringSel
       p.textChannelId = i.channelId;
       await p.join(vc.id);
       // a live station never ends by itself: picking one means "play it now"
-      const pos = track.info.isStream ? await tuneIn(p, track, i.user.id, true) : await p.add([makeEntry(track, i.user.id)]);
+      const pos = track.info.isStream ? await tuneIn(p, track, i.user.id, true) : await p.add([makeEntry(track, i.user.id)], 'end', i.id);
       await i.followUp({ embeds: [infoEmbed(`${pos === 0 ? (track.info.isStream ? '📻 Tuned in' : 'Starting') : `Added to the queue (#${pos})`}: ${trackLine(track)}`)] });
     } catch (e) {
       await i.followUp({ embeds: [errorEmbed(errMsg(e))], flags: EPHEMERAL });
