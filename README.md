@@ -1,8 +1,8 @@
 # AnyaWave Test Bot 🎧
 
-A Discord music bot written in TypeScript, made to **test every feature of [AnyaWave](https://github.com/catlookkas24-beluga/anyawave-native)** (the Lavalink v4 compatible audio server). It talks to AnyaWave directly (REST + WebSocket, no Lavalink library in between), so every AnyaWave extra is reachable.
+A Discord music bot written in TypeScript, made to **test every feature of [AnyaWave](https://github.com/catlookkas24-beluga/anyawave-native)** (the Lavalink v4 compatible audio server). It talks to AnyaWave directly with **API v5** (no Lavalink library). The queue, repeat, gapless and crossfade run on the server. Needs the `New-Update` branch of anyawave-native.
 
-บอทเพลง Discord เขียนด้วย TypeScript สำหรับ **ทดสอบทุกระบบของ AnyaWave** เชื่อมต่อ AnyaWave ตรง ๆ (REST + WebSocket) ไม่ผ่านไลบรารี Lavalink จึงเข้าถึงส่วนเสริมของ AnyaWave ได้ครบ
+บอทเพลง Discord เขียนด้วย TypeScript สำหรับ **ทดสอบทุกระบบของ AnyaWave** ใช้ **API v5** ของ AnyaWave คิว เล่นซ้ำ ต่อเพลงไร้รอยต่อ และครอสเฟดทำงานฝั่งเซิร์ฟเวอร์ (ต้องใช้ branch `New-Update`) อีเวนต์ยังรับผ่าน WebSocket `/v4/websocket` เพราะ v5 ยังไม่มีของตัวเอง
 
 ## What it covers / รองรับอะไรบ้าง
 
@@ -10,7 +10,9 @@ A Discord music bot written in TypeScript, made to **test every feature of [Anya
 |---|---|
 | Links: **Spotify, Apple Music, Deezer, Tidal**, YouTube, SoundCloud (tracks, albums, playlists) | `/play <link>` |
 | Text search: SoundCloud `scsearch`, YouTube `ytsearch`, Apple Music `amsearch`, Deezer `dzsearch`, Tidal `tidalsearch` | `/play`, `/search` with the `source` option |
-| Gapless hand-over (`nextTrack`) | automatic: the next song is always queued on the server |
+| Server queue (v5) | `/queue /move /undo /dedupe /fair /timeline /skipto`, revision check + Idempotency-Key |
+| Sleep timer, snapshot, live events (v5) | `/sleep`, `/snapshot`, `/live` |
+| More sources | Spotify `spsearch`, Audius, Bandcamp, QQ Music, JOOX, Mixcloud search; Amazon Music links |
 | Crossfade (`crossfade`: smart / fixed) | `/crossfade`, also used by `/skip` |
 | Filters: 16 presets, equalizer, parametric EQ, timescale, tremolo, vibrato, 8D rotation, karaoke, low pass, reverb, echo, stereo, compressor, limiter, preamp, raw JSON | `/filters ...` |
 | Hi-fi output (`/hifi/stream`, FLAC / ALAC / WAV) | `/hifi tiers`, `/hifi link` (owner only) |
@@ -72,7 +74,7 @@ npm start          # or: npm run dev
 ## Notes
 
 - Tidal links and `tidalsearch` need `AW_TIDAL_CLIENT_ID` and `AW_TIDAL_CLIENT_SECRET` on the AnyaWave server.
-- Spotify has no text search on AnyaWave: paste a Spotify link.
+- Spotify search (`spsearch`) needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET` on AnyaWave; Spotify links work without them.
 - `/hifi link` makes a URL that contains the AnyaWave password. It is sent privately to owners only; never post it.
 - Audio of Spotify / Apple Music / Deezer / Tidal / YouTube tracks is matched on SoundCloud (then Audius) by AnyaWave. A song that does not exist there fails with "no playable SoundCloud match".
 - Voice: the bot joins with raw gateway opcode 4 and forwards `VOICE_STATE_UPDATE` / `VOICE_SERVER_UPDATE` to AnyaWave (with `channelId`, which AnyaWave needs for DAVE).

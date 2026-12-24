@@ -1,7 +1,7 @@
 {
   "name": "anyawave-test-bot",
-  "version": "1.0.0",
-  "description": "Discord music test bot for AnyaWave (Lavalink v4 compatible server): Spotify, Apple Music, Deezer, Tidal, YouTube and SoundCloud links, crossfade, filters, hi-fi",
+  "version": "2.0.0",
+  "description": "Discord music test bot for AnyaWave (API v5): Spotify, Apple Music, Deezer, Tidal, YouTube and SoundCloud links, crossfade, filters, hi-fi",
   "main": "dist/index.js",
   "private": true,
   "engines": { "node": ">=20" },
