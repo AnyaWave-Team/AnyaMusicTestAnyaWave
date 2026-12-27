@@ -22,7 +22,20 @@ A Discord music bot written in TypeScript, made to **test every feature of [Anya
 | Server restart / sleeping Render instance | the bot reconnects and **continues the song where it stopped** |
 | Voice websocket closed (`WebSocketClosedEvent`) | rejoins the voice channel by itself |
 
-Player commands: `/play /search /nowplaying /pause /resume /skip /previous /skipto /stop /leave /queue /seek /volume /loop /shuffle /remove /clear`. The Now Playing message has buttons (previous, pause, skip, loop, shuffle, stop).
+## Web player / เว็บเลือกเพลง
+
+The bot serves its own website on `PORT`. Type **`/web`** in Discord: the button signs you in as yourself (works once, 10 minutes; the browser stays signed in for a week).
+
+- **Search** every source of the bot, or paste a link (song, album, playlist, radio).
+- **Listen here:** real audio in the browser, not a preview. AnyaWave encodes it (`/hifi/stream`, AAC 256 kbps), the bot repacks it so it starts in about a second and can be seeked. Queue, repeat, shuffle, lock screen controls. The AnyaWave password never reaches the browser.
+- **Discord voice channel:** play, queue, skip, seek, volume and repeat for your server, live. The same rule as the slash commands: you must sit in the bot's voice channel.
+- **The scene (WebGL2, no library):** the cover hangs over a sea like a moon; the sea is the spectrum of the song you hear, and takes the colours of the cover. In Discord mode the browser has no sound to measure, so the sea is calm.
+
+พิมพ์ **`/web`** ใน Discord แล้วกดปุ่ม จะค้นหาเพลง ฟังเสียงจริงในเบราว์เซอร์ หรือสั่งเล่นในห้องเสียงได้เลย
+
+Needs `ffmpeg` on the AnyaWave server (its Dockerfile has it). AnyaWave encodes 2 songs at a time by default: raise `AW_HIFI_MAX` there for more listeners. A song is encoded once (a few seconds), then shared from memory.
+
+Player commands: `/web /play /search /nowplaying /pause /resume /skip /previous /skipto /stop /leave /queue /seek /volume /loop /shuffle /remove /clear`. The Now Playing message has buttons (previous, pause, skip, loop, shuffle, stop).
 
 ## 1. Create the Discord bot
 
@@ -49,6 +62,10 @@ Copy `.env.example` to `.env` (or set the same names in your host's environment 
 | `DEFAULT_SOURCE` | no | `scsearch` (default), `ytsearch`, `amsearch`, `dzsearch`, `tidalsearch` |
 | `DEFAULT_CROSSFADE_MS` | no | crossfade for new players, 0 = off |
 | `IDLE_LEAVE_SECONDS` / `ALONE_LEAVE_SECONDS` | no | auto-leave timers |
+| `WEB_URL` | no | address of the web player, e.g. `https://my-bot.onrender.com`. Found by itself on Render and Railway |
+| `WEB_PUBLIC` | no | `true` = anybody with the address may search and listen in the browser (Discord still needs `/web`). Default `false` |
+| `WEB_QUALITY` | no | `high` (AAC 256 kbps, default) or `efficient` (about 96 kbps, less traffic) |
+| `WEB_CACHE_MB` | no | memory for finished songs, default 96 |
 
 ## 3. Run it
 
@@ -60,7 +77,7 @@ npm run build
 npm start          # or: npm run dev
 ```
 
-**On Render:** New → Web Service → this repo → Build Command `npm install && npm run build` → Start Command `npm start` → add the environment variables. The bot opens a tiny `/health` page on `PORT`, so Render health checks and UptimeRobot work.
+**On Render:** New → Web Service → this repo → Build Command `npm install && npm run build` → Start Command `npm start` → add the environment variables. The web player is the address Render gives the service. `/health` on the same `PORT` answers `ok`, so Render health checks and UptimeRobot work.
 
 ## 4. Test plan for AnyaWave
 
