@@ -1,5 +1,6 @@
-import { Player } from '/audio.js';
+import { Listener, Meter, Mixer, PLAIN, Player } from '/audio.js';
 import { Scene } from '/scene.js';
+import { Tuner } from '/tune.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -47,10 +48,17 @@ class Here {
     this.loop = 'off';
     this.loading = false;
     this.failures = 0;
-    this.p = new Player();
-    this.p.volume = store.get('volume', 100) / 100;
-    const on = (type, fn) => this.p.addEventListener(type, fn);
-    on('playing', () => { this.loading = false; this.failures = 0; changed(); });
+    this.mix = new Mixer();
+    this.players = [new Player(this.mix), new Player(this.mix)]; // two, so that songs can overlap
+    this.p = this.players[0];
+    this.sound = { ...structuredClone(PLAIN), ...store.get('sound', {}) };
+    this.crossfade = store.get('crossfade', 0);
+    this.mix.fades = this.crossfade > 0;
+    this.mix.volume = store.get('volume', 100) / 100;
+    this.mix.tune(this.sound);
+    // only the player that has the word is listened to: the other one is fading out
+    const on = (type, fn) => { for (const p of this.players) p.addEventListener(type, (e) => { if (p === this.p) fn(e); }); };
+    on('playing', () => { this.loading = false; this.failures = 0; this.handover?.(); changed(); });
     on('waiting', () => { this.loading = true; changed(); });
     on('play', changed);
     on('pause', changed);
@@ -65,22 +73,43 @@ class Here {
         this.current = null; // not worth going back to
         void this.next(true);
       }
-      else { this.p.halt(); this.dead = true; changed(); }
+      else { this.cut(); this.p.halt(); this.dead = true; changed(); }
     });
   }
 
   get paused() { return this.p.paused; }
   get position() { return this.p.time; }
   get length() { return this.current?.length ? this.current.length / 1000 : Number.isFinite(this.p.el.duration) ? this.p.el.duration : 0; }
-  get volume() { return Math.round(this.p.volume * 100); }
-  get muted() { return this.p.muted || this.volume === 0; }
+  get volume() { return Math.round(this.mix.volume * 100); }
+  get muted() { return this.mix.muted || this.volume === 0; }
 
-  start(track) {
+  /** a skip by hand overlaps only briefly */
+  get brief() { return Math.min(1.5, this.crossfade); }
+
+  /** the end of an overlap that is still going on */
+  cut() {
+    this.handover = null;
+    for (const p of this.players) if (p !== this.p && p.run) p.halt();
+  }
+
+  start(track, overlap = 0) {
     this.current = track;
     this.loading = true;
     this.dead = false;
     this.warmed = null;
-    this.p.load(track.id, track);
+    this.cut();
+    const old = this.p;
+    if (this.crossfade) for (const p of this.players) p.unlock();
+    if (overlap > 0 && old.run && !old.paused) {
+      const next = this.p = this.players.find((p) => p !== old);
+      next.load(track.id, track, 0);
+      // the old song keeps its volume until the new one can really be heard
+      this.handover = () => {
+        this.handover = null;
+        void next.fadeTo(1, overlap);
+        void old.fadeTo(0, overlap).then(() => { if (this.p !== old) old.halt(); });
+      };
+    } else old.load(track.id, track);
     this.changed();
     if (track.live) return;
     remember(track.author);
@@ -106,7 +135,7 @@ class Here {
       const [first, ...rest] = tracks;
       if (album) this.queue = [...this.queue.filter((t) => !t.album), ...rest];
       else this.queue.unshift(...rest);
-      this.start(first);
+      this.start(first, this.brief);
       return 0;
     }
     if (how === 'next') this.queue.unshift(...tracks);
@@ -115,13 +144,13 @@ class Here {
     return how === 'next' ? 1 : this.queue.length - tracks.length + 1;
   }
 
-  async next(ended = false) {
+  async next(ended = false, overlap = ended ? 0 : this.brief) {
     if (this.current) {
       this.history.push(this.current);
       if (this.loop === 'queue') this.queue.push(this.current);
     }
     const track = this.queue.shift();
-    if (track) return this.start(track);
+    if (track) return this.start(track, overlap);
     if (ended) {
       this.history.pop();
       this.dead = true; // the last song stays on screen and can be played again
@@ -132,20 +161,36 @@ class Here {
   async previous() {
     if (this.position > 4 || !this.history.length) return this.dead ? this.start(this.current) : this.p.seek(0);
     if (this.current) this.queue.unshift(this.current);
-    this.start(this.history.pop());
+    this.start(this.history.pop(), this.brief);
   }
 
   async toggle() {
     if (this.dead || (this.current.live && this.p.paused)) this.start(this.current); // radio goes on without us
     else if (this.p.paused) this.p.play();
-    else this.p.pause();
+    else this.hold();
   }
 
+  hold() { this.cut(); if (this.p.fade < 1) { this.p.settle(); this.p.fade = 1; this.p.show(); } this.p.pause(); }
+
   async seek(s) { this.p.seek(s); }
-  async setVolume(v) { this.p.muted = false; this.p.volume = v / 100; store.set('volume', v); this.changed(); }
+  async setVolume(v) { this.mix.muted = false; this.mix.volume = v / 100; store.set('volume', v); this.changed(); }
   async mute() {
     if (this.volume === 0) return this.setVolume(60);
-    this.p.muted = !this.p.muted;
+    this.mix.muted = !this.mix.muted;
+    this.changed();
+  }
+  async setSound(sound) {
+    this.sound = sound;
+    this.mix.tune(sound);
+    store.set('sound', sound);
+    this.changed();
+  }
+  async setCrossfade(seconds) {
+    this.crossfade = seconds;
+    this.mix.fades = seconds > 0;
+    if (seconds) for (const p of this.players) p.unlock();
+    this.mix.refresh();
+    store.set('crossfade', seconds);
     this.changed();
   }
   async setLoop(mode) { this.loop = mode; this.changed(); }
@@ -154,12 +199,17 @@ class Here {
     for (let i = q.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [q[i], q[j]] = [q[j], q[i]]; }
     this.changed();
   }
-  async jump(track) { this.history.push(this.current); this.queue.splice(0, this.queue.indexOf(track) + 1); this.start(track); }
+  async jump(track) { this.history.push(this.current); this.queue.splice(0, this.queue.indexOf(track) + 1); this.start(track, this.brief); }
   async remove(track) { this.queue = this.queue.filter((t) => t !== track); this.changed(); }
 
   /** let the bot load the next song a little early, so it starts at once */
   prepare() {
     const next = this.queue[0];
+    // time to let the songs overlap? (half a second more, for the new one to arrive)
+    const left = (this.length - this.position) / (this.current.live ? 1 : this.sound.speed);
+    if (this.crossfade && next && this.length > this.crossfade * 2.5 && this.loop !== 'track' && !this.handover && !this.p.paused && left > 0.3 && left < this.crossfade + 0.5) {
+      return void this.next(true, Math.min(this.crossfade, left));
+    }
     if (!next || next.live || this.warmed === next.id || !this.length || this.length - this.position > 25) return;
     this.warmed = next.id;
     api(`warm/${next.id}`, {}).catch(() => {});
@@ -196,6 +246,35 @@ class Discord {
   get queue() { return this.s?.queue ?? []; }
   get paused() { return !this.current || this.s.paused; }
   get loop() { return this.s?.loop ?? 'off'; }
+  get sound() { return this.wish('sound') ?? this.s?.sound ?? PLAIN; }
+  get crossfade() { return this.wish('crossfade') ?? this.s?.sound?.crossfade ?? 0; }
+  wishes = {};
+  wish(type) {
+    const w = this.wishes[type];
+    return w && (w.sending || performance.now() < w.until) ? w.value : undefined;
+  }
+  /** the last value of a control that is being moved; shown at once, sent one at a time */
+  async ask(type, value) {
+    const w = this.wishes[type] ??= {};
+    w.value = value;
+    this.changed();
+    if (w.sending) return;
+    w.sending = true;
+    try {
+      for (let sent; sent !== w.value;) {
+        sent = w.value;
+        await this.act(type, { value: sent });
+        await new Promise((r) => setTimeout(r, 180));
+      }
+      w.until = performance.now() + 1500; // the next report of the bot has it
+    } catch (e) {
+      w.until = 0;
+      throw e;
+    } finally { w.sending = false; }
+  }
+  setSound(sound) { return this.ask('sound', sound); }
+  setCrossfade(seconds) { return this.ask('crossfade', seconds); }
+
   /** what was just asked for counts until the bot reports the same: otherwise the slider jumps back under the finger */
   get volume() {
     const real = Math.min(100, this.s?.volume ?? 100);
@@ -204,7 +283,7 @@ class Discord {
   }
   get muted() { return this.volume === 0; }
   get length() { return (this.current?.length ?? 0) / 1000; }
-  get position() { return Math.min(this.at + (this.paused ? 0 : (performance.now() - this.since) / 1000), this.length || Infinity); }
+  get position() { return Math.min(this.at + (this.paused ? 0 : ((performance.now() - this.since) / 1000) * (this.s?.rate ?? 1)), this.length || Infinity); }
 
   async play(tracks, how) {
     this.loading = true;
@@ -219,7 +298,10 @@ class Discord {
     }
   }
 
-  act(type, more) { return api('discord/action', { type, ...more }); }
+  act(type, more) {
+    if (type === 'crossfade') more = { value: more.value * 1000 };
+    return api('discord/action', { type, ...more });
+  }
   toggle() {
     const { paused } = this;
     this.at = this.position;
@@ -272,9 +354,34 @@ const albums = new Map(); // id -> { id, title, tracks } once opened
 let saved = store.get('saved', []);
 let recent = store.get('recent', []);
 
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const meter = new Meter();
+let delay = store.get('delay', 150); // ms between the bot sending the sound and the room hearing it
+const ear = new Listener();
+/**
+ * Looks at the music that is heard right now: the finished mix of this browser, or in Discord mode the same song at
+ * the position the bot reports. Fills `notes`; false = nothing to be heard, and then nothing moves.
+ */
+function hear(notes) {
+  const c = out.current;
+  if (!c || out.paused) return false;
+  if (out === here) {
+    const mix = here.mix.samples();
+    const pcm = mix ?? here.p.samples();
+    if (!pcm) return false;
+    meter.look(pcm, mix ? here.mix.rate : ear.rate, notes);
+    return true;
+  }
+  if (still.matches) return false;
+  const pcm = ear.samples(c, discord.position - delay / 1000);
+  if (!pcm) return false;
+  meter.look(pcm, ear.rate, notes, discord.sound.eq);
+  return true;
+}
+
 const scene = (() => {
   try {
-    const s = new Scene($('waves'), (row) => out === here && here.p.spectrum(row));
+    const s = new Scene($('waves'), hear);
     if (!s.gl) $('waves').classList.add('off');
     s.onframe = pulse;
     return s;
@@ -285,22 +392,49 @@ const scene = (() => {
   }
 })();
 
-const still = matchMedia('(prefers-reduced-motion: reduce)');
 const bars = document.getElementsByClassName('eq');
 let beat = 0;
 /** what moves with every frame of the music: the little bars and the cover of the big player */
 function pulse(heard, notes, loud, kick) {
+  if (!heard) meter.rest();
   for (const eq of bars) {
     if (eq.classList.contains('live') !== heard) {
       eq.classList.toggle('live', heard);
       if (!heard) for (const i of eq.children) i.style.scale = '';
     }
-    if (heard) for (let i = 0; i < eq.children.length; i++) eq.children[i].style.scale = `1 ${(0.16 + 0.84 * Math.min(1, Math.sqrt(notes[1 + i * 4]) * 1.05)).toFixed(3)}`;
+    if (heard) for (let i = 0; i < eq.children.length; i++) eq.children[i].style.scale = `1 ${(0.13 + 0.87 * meter.bars[i]).toFixed(3)}`;
   }
+  tuner?.paint(heard, notes);
   const b = heard ? Math.max(kick, loud * 0.8) : 0;
   beat += (b - beat) * (b > beat ? 0.6 : 0.16);
   if (!$('full').hidden) $('stage').style.setProperty('--beat', beat.toFixed(3));
 }
+
+// without WebGL there is no scene that calls pulse()
+if (!scene?.ready) {
+  const row = new Float32Array(24);
+  const loop = () => { const heard = hear(row) && !still.matches; pulse(heard, row, 0.2, heard ? meter.bars[0] : 0); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+
+const tuner = new Tuner({
+  state() {
+    const inRoom = out === discord;
+    return {
+      sound: out.sound,
+      crossfade: out.crossfade,
+      can: !inRoom || !!(discord.s?.together && discord.current),
+      where: !inRoom ? 'มีผลเฉพาะเครื่องนี้' : !discord.s?.together ? where() : discord.current ? `ทุกคนในห้อง ${discord.s.botChannel} จะได้ยินเหมือนกัน` : 'เปิดเพลงในห้องก่อน แล้วค่อยปรับ',
+      other: inRoom ? discord.s?.sound?.other : [],
+      delay: inRoom ? delay : null,
+      warn: !inRoom && here.mix.phone ? 'บน iPhone ถ้าเปิด EQ ฟิลเตอร์ หรือครอสเฟดแล้วล็อกจอ เสียงอาจหยุด' : '',
+    };
+  },
+  sound(s) { void attempt(() => out.setSound(s)); tuner.draw(); },
+  crossfade(v) { void attempt(() => out.setCrossfade(v)); tuner.draw(); },
+  delay(v) { delay = v; store.set('delay', v); },
+}, store);
+$('tune-shade').onclick = () => tuner.toggle(false);
 
 // ------------------------------------------------------------------ the island
 const island = {
@@ -700,7 +834,6 @@ function mark() {
     if (sounding) number.replaceWith(Object.assign(eqBars(), { number }));
     else number.replaceWith(number.number ?? number);
   }
-  for (const eq of bars) eq.classList.toggle('auto', !out.paused && (out === discord || !scene?.ready));
 }
 function drawSaved() {
   $('saved').replaceChildren(...(saved.length
@@ -866,6 +999,7 @@ function deviceMenu(from) {
   openMenu(from, [
     { icon: 'here', text: 'ฟังที่นี่', small: 'เสียงออกที่เครื่องนี้', checked: out === here, run: () => setOutput('here') },
     { icon: 'room', text: 'ห้องเสียง Discord', small: s ? where() : me.server ?? '', checked: out === discord, run: () => setOutput('discord') },
+    { icon: 'tune', text: 'ปรับเสียง', small: 'EQ ฟิลเตอร์ ครอสเฟด', run: () => tuner.toggle(true) },
   ]);
 }
 
@@ -967,6 +1101,7 @@ function draw() {
   if (route.name === 'queue' && shown !== queueKey()) show();
   else mark();
   mediaKeys(c);
+  tuner.draw();
 }
 
 function drawVolume() {
@@ -1002,6 +1137,7 @@ const actions = {
   album: () => openAlbumOf(out.current),
   more: (b) => songMenu(out.current, b, false),
   device: (b) => deviceMenu(b),
+  tune: () => tuner.toggle(!tuner.open),
 };
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
@@ -1105,6 +1241,7 @@ $('stage').addEventListener('pointerleave', () => { $('stage').style.setProperty
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('menu').hidden) closeMenu();
+    else if (tuner.open) tuner.toggle(false);
     else if (island.open) island.set(false);
     else if (!$('full').hidden) openFull(false);
     else e.target.blur?.();
@@ -1133,7 +1270,7 @@ for (const [name, fn] of [['play', () => here.toggle()], ['pause', () => here.to
 function setOutput(name) {
   out = name === 'discord' ? discord : here;
   store.set('output', name);
-  if (out === discord) { here.p.pause(); discord.open(); } else discord.close();
+  if (out === discord) { here.hold(); discord.open(); } else { discord.close(); ear.stop(); }
   draw();
   if (route.name === 'queue') show();
 }

@@ -26,6 +26,7 @@
   <symbol id="i-queue" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h9"/></symbol>
   <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 19V5L7.5 9.500Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M15.5 9a4 4 0 0 1 0 6M18 6.500a7.5 7.5 0 0 1 0 11"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7.5v5.5M12 16.3v.1"/></symbol>
+  <symbol id="i-tune" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 4v5M6 14v6M12 4v9M12 18v2M18 4v2M18 11v9M3.5 11.5h5M9.5 15.5h5M15.5 8.5h5"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 10.5 12 4l8 6.5V20h-5.500v-6h-5v6H4Z"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 4v16M10 4v16M14.5 4.800l3-.8 3.7 15-3 .8Z"/></symbol>
   <symbol id="i-disc" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 14.500a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/></symbol>
@@ -89,6 +90,7 @@
       <div class="line"><span data-now>0:00</span><input type="range" data-range="seek" min="0" max="1000" value="0" aria-label="ตำแหน่งในเพลง"><span data-total>0:00</span></div>
     </div>
     <div class="right">
+      <button class="icon" data-act="tune" aria-label="ปรับเสียง: EQ ฟิลเตอร์ ครอสเฟด"><svg><use href="#i-tune"/></svg></button>
       <div class="volume"><button class="icon" data-act="mute" aria-label="ปิดเสียง"><svg><use href="#i-volume"/></svg></button><input type="range" data-range="volume" min="0" max="100" value="100" aria-label="ระดับเสียง"></div>
     </div>
     <span class="thin" aria-hidden="true"></span>
@@ -115,8 +117,9 @@
     </div>
     <div class="volume"><button class="icon" data-act="mute" aria-label="ปิดเสียง"><svg><use href="#i-volume"/></svg></button><input type="range" data-range="volume" min="0" max="100" value="100" aria-label="ระดับเสียง"><output data-volume>100</output></div>
     <div class="full-links">
-      <button class="text" data-act="album"><svg aria-hidden="true"><use href="#i-disc"/></svg>ดูทั้งอัลบั้ม</button>
-      <button class="text" id="to-queue"><svg aria-hidden="true"><use href="#i-queue"/></svg>คิวถัดไป</button>
+      <button class="text" data-act="album"><svg aria-hidden="true"><use href="#i-disc"/></svg>อัลบั้ม</button>
+      <button class="text" data-act="tune"><svg aria-hidden="true"><use href="#i-tune"/></svg>ปรับเสียง</button>
+      <button class="text" id="to-queue"><svg aria-hidden="true"><use href="#i-queue"/></svg>คิว</button>
     </div>
   </div>
 </section>
@@ -126,6 +129,40 @@
   <p id="gate-text">บอทจะส่งลิงก์ส่วนตัวให้คุณ กดแล้วเริ่มค้นหาและเล่นเพลงได้เลย</p>
 </section>
 
+<div class="shade" id="tune-shade" hidden></div>
+<section class="tune" id="tune" role="dialog" aria-label="ปรับเสียง" tabindex="-1" hidden>
+  <div class="tune-top"><h2>ปรับเสียง</h2><button class="text" id="t-reset">คืนค่าเดิม</button><button class="icon" id="tune-close" aria-label="ปิด"><svg><use href="#i-close"/></svg></button></div>
+  <p class="tune-where" id="t-where"></p>
+  <p class="tune-note" id="t-note"></p>
+  <div id="t-body">
+    <div class="chips line-of" id="t-eqs" role="group" aria-label="แบบ EQ"></div>
+    <div class="eq-box"><canvas id="eq" aria-hidden="true"></canvas><div class="eq-keys" id="eq-keys" role="group" aria-label="EQ 10 แถบ"></div></div>
+    <form class="keep" id="t-save" hidden><input id="t-name" maxlength="24" placeholder="ตั้งชื่อ EQ ของคุณ" aria-label="ชื่อ EQ ของคุณ" autocomplete="off"><button class="text">บันทึก</button></form>
+    <button class="text" id="t-forget" hidden>ลบ EQ ที่บันทึกไว้อันนี้</button>
+    <h3>ฟิลเตอร์</h3>
+    <div class="chips line-of" id="t-styles" role="group" aria-label="ฟิลเตอร์สำเร็จรูป"></div>
+    <div class="dials">
+      <label class="dial"><span>ความเร็ว</span><output id="t-speed-v"></output><input type="range" id="t-speed" min="50" max="150" step="1"></label>
+      <label class="dial"><span>ก้องแบบฮอลล์</span><output id="t-reverb-v"></output><input type="range" id="t-reverb" min="0" max="100" step="1"></label>
+      <label class="dial"><span>เอคโค่</span><output id="t-echo-v"></output><input type="range" id="t-echo" min="0" max="100" step="1"></label>
+      <label class="dial"><span>8D เสียงวนรอบหัว</span><output id="t-spin-v"></output><input type="range" id="t-spin" min="0" max="100" step="1"></label>
+    </div>
+    <button class="flip" id="t-follow" role="switch" aria-checked="true"><span>เสียงสูงต่ำตามความเร็ว</span><i></i></button>
+    <button class="flip" id="t-karaoke" role="switch" aria-checked="false"><span>คาราโอเกะ (ลดเสียงร้อง)</span><i></i></button>
+    <h3>ครอสเฟด</h3>
+    <p class="tune-help">เพลงถัดไปค่อย ๆ ดังขึ้นทับท้ายเพลงเดิม ไม่มีช่วงเงียบ</p>
+    <div class="dials">
+      <label class="dial"><span>ช่วงที่เพลงซ้อนกัน</span><output id="t-cross-v"></output><input type="range" id="t-cross" min="0" max="12" step="0.5"></label>
+    </div>
+    <div id="t-sync">
+      <h3>จังหวะของแท่งเสียง</h3>
+      <p class="tune-help">ถ้าแท่งขยับก่อนเสียงใน Discord ให้เลื่อนไปทางขวา ถ้าช้ากว่าให้เลื่อนไปทางซ้าย</p>
+      <div class="dials">
+      <label class="dial"><span>เลื่อนเวลา</span><output id="t-delay-v"></output><input type="range" id="t-delay" min="-500" max="1000" step="10"></label>
+      </div>
+    </div>
+  </div>
+</section>
 <div class="shade" id="shade" hidden></div>
 <div class="menu" id="menu" role="menu" hidden></div>
 
