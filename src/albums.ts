@@ -23,31 +23,33 @@ const cc = config.webCountry;
 // ------------------------------------------------------------------ fetching, with a small memory
 const cache = new Map<string, { until: number; value: Promise<unknown> }>();
 
-function getJson<T>(url: string, keepMs: number): Promise<T> {
+export function getJson<T>(url: string, keepMs: number): Promise<T>;
+export function getJson<T, R>(url: string, keepMs: number, pick: (data: T) => R): Promise<R>;
+export function getJson<T, R>(url: string, keepMs: number, pick?: (data: T) => R): Promise<R> {
   const old = cache.get(url);
-  if (old && old.until > Date.now()) return old.value as Promise<T>;
-  if (cache.size > 400) cache.delete(cache.keys().next().value!);
+  if (old && old.until > Date.now()) return old.value as Promise<R>;
+  cache.delete(url);
+  if (cache.size > 1500) cache.delete(cache.keys().next().value!);
   const value = (async () => {
     const res = await fetch(url, { signal: AbortSignal.timeout(8_000), headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { error?: { message?: string } };
+    const data = (await res.json()) as T & { error?: { message?: string } };
     if (data.error) throw new Error(data.error.message ?? 'error'); // Deezer answers errors with 200
-    return data;
+    return pick ? pick(data) : (data as unknown as R);
   })();
   cache.set(url, { until: Date.now() + keepMs, value });
   value.catch(() => cache.delete(url));
-  return value as Promise<T>;
+  return value;
 }
 
 // ------------------------------------------------------------------ the two catalogues
 interface ItunesAlbum { wrapperType?: string; collectionId?: number; collectionName?: string; artistName?: string; artworkUrl100?: string; trackCount?: number; releaseDate?: string }
-interface DeezerAlbum { id: number; title: string; cover_big?: string; nb_tracks?: number; record_type?: string; release_date?: string; artist?: { name?: string } }
-interface AppleFeed { feed?: { results?: { id: string; name: string; artistName: string; artworkUrl100?: string; releaseDate?: string }[] } }
+export interface DeezerAlbum { id: number; title: string; cover_big?: string; nb_tracks?: number; record_type?: string; release_date?: string; artist?: { name?: string } }
 
 const SUFFIX = / - (Single|EP)$/i;
-const bigger = (url?: string): string | null => url?.replace(/\/\d+x\d+bb\./, '/400x400bb.') ?? null;
+export const bigger = (url?: string): string | null => url?.replace(/\/\d+x\d+bb\./, '/400x400bb.') ?? null;
 
-const fromItunes = (a: ItunesAlbum): Album => ({
+export const fromItunes = (a: ItunesAlbum): Album => ({
   id: `am-${cc}-${a.collectionId}`,
   title: (a.collectionName ?? '').replace(SUFFIX, ''),
   artist: a.artistName ?? '',
@@ -57,7 +59,7 @@ const fromItunes = (a: ItunesAlbum): Album => ({
   single: / - Single$/i.test(a.collectionName ?? '') || a.trackCount === 1,
 });
 
-const fromDeezer = (a: DeezerAlbum): Album => ({
+export const fromDeezer = (a: DeezerAlbum): Album => ({
   id: `dz-${a.id}`,
   title: a.title,
   artist: a.artist?.name ?? '',
@@ -67,7 +69,7 @@ const fromDeezer = (a: DeezerAlbum): Album => ({
   single: a.record_type === 'single' || a.nb_tracks === 1,
 });
 
-const plain = (s: string): string => s.toLowerCase().normalize('NFKC').replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+export const plain = (s: string): string => s.toLowerCase().normalize('NFKC').replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
 
 /** albums that match the words; one catalogue being down or busy only makes the list shorter */
 export async function searchAlbums(words: string): Promise<Album[]> {
@@ -87,29 +89,6 @@ export async function searchAlbums(words: string): Promise<Album[]> {
     return !seen.has(key) && !!seen.add(key);
   });
   return [...once.filter((a) => !a.single), ...once.filter((a) => a.single)].slice(0, 24);
-}
-
-export interface Shelf {
-  title: string;
-  albums: Album[];
-}
-
-/** what the start page offers: the album charts (a chart that cannot be read is left out) */
-export async function shelves(): Promise<Shelf[]> {
-  const country = new Intl.DisplayNames(['th'], { type: 'region' }).of(cc.toUpperCase()) ?? cc.toUpperCase();
-  const [here, world] = await Promise.allSettled([
-    getJson<AppleFeed>(`https://rss.marketingtools.apple.com/api/v2/${cc}/music/most-played/25/albums.json`, 3 * HOUR),
-    getJson<{ data?: DeezerAlbum[] }>('https://api.deezer.com/chart/0/albums?limit=25', 3 * HOUR),
-  ]);
-  const out: Shelf[] = [];
-  if (here.status === 'fulfilled') {
-    const albums = (here.value.feed?.results ?? []).filter((a) => /^\d+$/.test(a.id)).map((a) => fromItunes({
-      collectionId: Number(a.id), collectionName: a.name, artistName: a.artistName, artworkUrl100: a.artworkUrl100, releaseDate: a.releaseDate,
-    }));
-    if (albums.length) out.push({ title: `อัลบั้มฮิตใน${country}`, albums });
-  }
-  if (world.status === 'fulfilled' && world.value.data?.length) out.push({ title: 'อัลบั้มฮิตบน Deezer', albums: world.value.data.map(fromDeezer) });
-  return out;
 }
 
 // ------------------------------------------------------------------ opening one

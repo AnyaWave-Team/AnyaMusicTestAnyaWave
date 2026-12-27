@@ -5,11 +5,13 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import type { Guild, VoiceBasedChannel } from 'discord.js';
-import { albumLink, albumOf, searchAlbums, shelves } from './albums';
+import { albumLink, albumOf, searchAlbums } from './albums';
 import { toIdentifier, tuneIn, type Ctx } from './commands';
 import { config, SOURCES } from './config';
+import type { History } from './history';
 import type { LoadResult, Track } from './node';
 import { makeEntry, type Entry, type GuildPlayer, type LoopMode } from './player';
+import { feed, genres, mix, picks, songLink } from './recommend';
 import { AudioCache } from './stream';
 import { errMsg } from './util';
 
@@ -87,6 +89,31 @@ function trackById(id: unknown): Track {
   const t = typeof id === 'string' ? tracks.get(id) : undefined;
   if (!t) throw new HttpError(404, 'ไม่พบเพลงนี้แล้ว ลองค้นหาใหม่อีกครั้ง', 'unknown_track');
   return t;
+}
+
+/**
+ * The same for songs of the recommendations, which AnyaWave has not seen yet: they are opened when they are needed.
+ * The track is kept under both ids.
+ */
+const opening = new Map<string, Promise<Track>>();
+async function openTrack(ctx: Ctx, id: unknown): Promise<Track> {
+  const link = typeof id === 'string' && !tracks.has(id) ? songLink(id) : undefined;
+  if (!link) return trackById(id);
+  const key = id as string;
+  let job = opening.get(key);
+  if (!job) {
+    job = (async () => {
+      const r = await ctx.node.loadTracks(link);
+      const t = r.loadType === 'track' ? r.data : undefined;
+      if (!t) throw new HttpError(502, `เปิดเพลงนี้ไม่ได้${r.loadType === 'error' ? `: ${r.data.message.replace(/^HTTP \d+: /, '')}` : ''}`, 'audio');
+      remember(t);
+      tracks.set(key, t);
+      return t;
+    })();
+    opening.set(key, job);
+    void job.catch(() => {}).finally(() => opening.delete(key));
+  }
+  return job;
 }
 
 const sourceNames: Record<string, string> = {
@@ -206,6 +233,7 @@ async function fetchArt(url: string): Promise<{ type: string; data: Buffer }> {
 // ------------------------------------------------------------------ the server
 export interface WebHost {
   ctx(): Ctx | null;
+  history: History;
   health(): string;
   log(msg: string): void;
 }
@@ -213,6 +241,7 @@ export interface WebHost {
 export function startWeb(host: WebHost): { close(): void } {
   const files = loadFiles();
   let cache: AudioCache | null = null;
+  const filling = new Map<string, object>(); // server -> the list that is being added song by song
 
   const ready = (): Ctx => {
     const ctx = host.ctx();
@@ -275,8 +304,10 @@ export function startWeb(host: WebHost): { close(): void } {
     if (player?.current && player.voiceChannelId && player.voiceChannelId !== voice.id) throw new HttpError(409, 'บอทกำลังเล่นอยู่ในอีกห้อง');
     if (player?.voiceChannelId !== voice.id && !voice.joinable) throw new HttpError(403, 'บอทเข้าห้องเสียงของคุณไม่ได้ (ไม่มีสิทธิ์หรือห้องเต็ม)');
     const ids = (Array.isArray(body.ids) ? body.ids : []).slice(0, config.maxPlaylistTracks);
-    const list = ids.map(trackById);
-    if (!list.length) throw new HttpError(400, 'ไม่ได้เลือกเพลง');
+    if (!ids.length) throw new HttpError(400, 'ไม่ได้เลือกเพลง');
+    // songs AnyaWave has not opened yet: play the first at once and let the others follow
+    const later = ids.findIndex((id, i) => i > 0 && !tracks.has(String(id)));
+    const list = later < 0 && ids.length > 1 ? ids.map(trackById) : await Promise.all(ids.slice(0, later < 0 ? 1 : later).map((id) => openTrack(ctx, id)));
     const now = body.now === true;
     const next = now || body.next === true;
     const p = ctx.ensurePlayer(s.guildId, s.channelId);
@@ -284,11 +315,38 @@ export function startWeb(host: WebHost): { close(): void } {
     const first = list[0]!;
     if (list.length === 1 && first.info.isStream) return { position: await tuneIn(p, first, s.userId, now) };
     const position = await p.add(list.map((t) => makeEntry(t, s.userId)), next ? 'next' : 'end');
-    if (now && position !== 0) {
-      await p.skip();
-      return { position: 0 };
-    }
-    return { position };
+    if (now && position !== 0) await p.skip();
+    if (later > 0) fill(ctx, p, s, ids.slice(later));
+    return { position: now ? 0 : position, following: later > 0 ? ids.length - later : 0 };
+  };
+
+  /**
+   * Adds the rest of a list in the background, slowly: Apple allows about 20 look-ups a minute. The queue still grows
+   * much faster than it is played. Ends when the bot leaves, the queue is cleared or another list is started.
+   */
+  const fill = (ctx: Ctx, p: GuildPlayer, s: Session, ids: unknown[]): void => {
+    const me = {};
+    filling.set(s.guildId, me);
+    void (async () => {
+      let failed = 0;
+      for (const id of ids) {
+        const known = tracks.has(String(id));
+        if (!known) await new Promise((r) => setTimeout(r, String(id).startsWith('as-') ? 3_200 : 300));
+        if (filling.get(s.guildId) !== me || p.destroyed || !p.current) break; // !current = somebody stopped the music
+        try {
+          const t = await openTrack(ctx, id);
+          if (filling.get(s.guildId) !== me || p.destroyed) return;
+          await p.add([makeEntry(t, s.userId)], 'end');
+          failed = 0;
+        } catch (e) {
+          if (++failed > 4) {
+            host.log(`web: gave up adding a list: ${errMsg(e)}`);
+            break;
+          }
+        }
+      }
+      if (filling.get(s.guildId) === me) filling.delete(s.guildId);
+    })();
   };
 
   const discordAction = async (ctx: Ctx, s: Session, body: Record<string, unknown>): Promise<void> => {
@@ -319,7 +377,9 @@ export function startWeb(host: WebHost): { close(): void } {
         return p.setLoop(body.value as LoopMode);
       case 'jump': return void (await p.skipTo(position()));
       case 'remove': return void (await p.remove(position()));
-      case 'clear': return void (await p.clear());
+      case 'clear':
+        filling.delete(s.guildId);
+        return void (await p.clear());
       default: throw new HttpError(400, 'ไม่รู้จักคำสั่งนี้');
     }
   };
@@ -396,8 +456,9 @@ export function startWeb(host: WebHost): { close(): void } {
   };
 
   const stream = async (req: IncomingMessage, res: ServerResponse, id: string, from: number): Promise<void> => {
-    const shared = audio().get(id, trackById(id));
+    const track = await openTrack(ready(), id);
     const signal = gone(req, res);
+    const shared = audio().get(id, track);
     const parts = shared.read(from, signal);
     let first: IteratorResult<Buffer>;
     try {
@@ -422,8 +483,9 @@ export function startWeb(host: WebHost): { close(): void } {
 
   /** browsers without Media Source Extensions (iOS before 17.1): the finished file, with ranges */
   const file = async (req: IncomingMessage, res: ServerResponse, id: string): Promise<void> => {
-    const shared = audio().get(id, trackById(id));
+    const track = await openTrack(ready(), id);
     const signal = gone(req, res);
+    const shared = audio().get(id, track);
     let data: Buffer;
     try {
       data = await shared.whole(signal);
@@ -479,14 +541,14 @@ export function startWeb(host: WebHost): { close(): void } {
     }
     if (!p.startsWith('/api/')) throw new HttpError(404, 'ไม่พบหน้านี้');
 
-    const m = /^\/api\/(stream|file|art|warm)\/([\w-]{16})$/.exec(p);
+    const m = /^\/api\/(stream|file|art|warm)\/([\w-]{4,40})$/.exec(p);
     if (m) {
       const [, what, id] = m as unknown as [string, string, string];
       if (what === 'warm' && req.method === 'POST') {
         const { key } = listener(req);
         await readBody(req);
         limit(`stream:${key}`, 60);
-        audio().get(id, trackById(id)).warm();
+        audio().get(id, await openTrack(ready(), id)).warm();
         json(res, 200, {});
         return;
       }
@@ -494,7 +556,7 @@ export function startWeb(host: WebHost): { close(): void } {
       const { key } = listener(req);
       if (what === 'art') {
         limit(`art:${key}`, 400);
-        const art = await fetchArt(trackById(id).info.artworkUrl ?? '');
+        const art = await fetchArt((await openTrack(ready(), id)).info.artworkUrl ?? '');
         res.writeHead(200, { 'Content-Type': art.type, 'Content-Length': art.data.length, 'Cache-Control': 'private, max-age=86400' });
         res.end(art.data);
         return;
@@ -546,10 +608,44 @@ export function startWeb(host: WebHost): { close(): void } {
         json(res, 200, { albums: q && !/^[a-z]+:/i.test(q) ? await searchAlbums(q) : [] });
         return;
       }
-      case 'GET /api/home':
-        listener(req);
-        json(res, 200, { shelves: await shelves() });
+      // the feed of the start page, piece by piece
+      case 'GET /api/feed': {
+        const { key } = listener(req);
+        limit(`feed:${key}`, 180);
+        const heard = (url.searchParams.get('heard') ?? '').split('|').map((x) => x.trim().slice(0, 80)).filter(Boolean);
+        json(res, 200, await feed(url.searchParams.get('at') ?? '', heard));
         return;
+      }
+      case 'GET /api/mix': {
+        const { key } = listener(req);
+        limit(`feed:${key}`, 180);
+        const m = await mix(url.searchParams.get('id') ?? '');
+        if (!m?.songs.length) throw new HttpError(404, 'ไม่พบรายการเพลงนี้');
+        json(res, 200, { title: m.title, tracks: m.songs });
+        return;
+      }
+      // the search page before anything is typed: the server's own songs and the genres
+      case 'GET /api/discover': {
+        const { session, key } = listener(req);
+        limit(`feed:${key}`, 180);
+        const guild = session ? host.ctx()?.client.guilds.cache.get(session.guildId) : undefined;
+        const played = session ? host.history.of(session.guildId) : [];
+        json(res, 200, { server: guild?.name ?? null, often: played.slice(0, 24).map((x) => trackView(x.track)), genres: await genres() });
+        return;
+      }
+      case 'GET /api/picks': {
+        const { session, key } = listener(req);
+        limit(`feed:${key}`, 180);
+        json(res, 200, await picks(session ? host.history.of(session.guildId) : [], Math.min(500, Math.max(0, Math.floor(Number(url.searchParams.get('at'))) || 0))));
+        return;
+      }
+      // what the lists do not say about a song: its length
+      case 'GET /api/song': {
+        const { key } = listener(req);
+        limit(`stream:${key}`, 60);
+        json(res, 200, { length: (await openTrack(ready(), url.searchParams.get('id'))).info.length });
+        return;
+      }
       case 'GET /api/album': {
         const { key } = listener(req);
         limit(`search:${key}`, 60);
@@ -559,7 +655,7 @@ export function startWeb(host: WebHost): { close(): void } {
       case 'GET /api/album-of': {
         const { key } = listener(req);
         limit(`search:${key}`, 60);
-        const id = await albumOf(trackById(url.searchParams.get('track')));
+        const id = await albumOf(await openTrack(ready(), url.searchParams.get('track')));
         if (!id) throw new HttpError(404, 'หาอัลบั้มของเพลงนี้ไม่เจอ ลองค้นหาชื่ออัลบั้มแทน');
         json(res, 200, { id });
         return;

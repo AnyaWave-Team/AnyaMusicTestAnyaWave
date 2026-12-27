@@ -4,6 +4,8 @@ import { config } from './config';
 import { AnyaWaveNode, NodeEvent, PlayerUpdateMsg } from './node';
 import { GuildPlayer, PlayerHost } from './player';
 import { errMsg } from './util';
+import { History } from './history';
+import { VoiceStatus } from './status';
 import { startWeb } from './web';
 
 const log = (msg: string): void => console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -15,7 +17,9 @@ let node: AnyaWaveNode | null = null;
 let ctx: Ctx | null = null;
 
 // ------------------------------------------------------------------ web player + /health (Render, UptimeRobot)
+const history = new History(log);
 const web = startWeb({
+  history,
   ctx: () => ctx,
   health: () => `ok\nnode: ${node?.connected ? 'connected' : 'not connected'}\nplayers: ${players.size}\n`,
   log,
@@ -36,6 +40,8 @@ async function sendTo(channelId: string | null, options: unknown): Promise<void>
   }
 }
 
+const voiceStatus = new VoiceStatus(client, log, (channelId, text) => void sendTo(channelId, { content: text, allowedMentions: { parse: [] } }));
+
 function buildHost(n: AnyaWaveNode): PlayerHost {
   return {
     node: n,
@@ -54,6 +60,11 @@ function buildHost(n: AnyaWaveNode): PlayerHost {
     announce(p) {
       void sendTo(p.textChannelId, { embeds: [nowPlayingEmbed(p)], components: controlRows(p), allowedMentions: { parse: [] } });
     },
+    changed(p) {
+      voiceStatus.update(p);
+      history.update(p);
+    },
+    leaving: (guildId) => voiceStatus.clear(guildId),
     removePlayer(guildId) {
       players.delete(guildId);
     },
@@ -90,6 +101,8 @@ client.on(Events.VoiceStateUpdate, (_old, now) => {
 client.once(Events.ClientReady, async (c) => {
   log(`logged in as ${c.user.tag}`);
   c.user.setPresence({ activities: [{ name: '/play • AnyaWave test bot', type: ActivityType.Listening }] });
+
+  void voiceStatus.loadEmoji(c.application.id);
 
   const n = new AnyaWaveNode(config.nodeUrl, config.nodePassword, c.user.id);
   node = n;
@@ -171,6 +184,7 @@ async function shutdown(): Promise<void> {
   shuttingDown = true;
   log('shutting down: leaving voice channels');
   web.close();
+  history.save();
   await Promise.race([
     Promise.all([...players.values()].map((p) => p.destroy(true).catch(() => undefined))),
     new Promise((r) => setTimeout(r, 4000)),

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import 'dotenv/config';
 
 function required(name: string): string {
@@ -73,11 +74,17 @@ export const config = {
   registerCommands: bool('REGISTER_COMMANDS', true),
   port: int('PORT', 3000, 1, 65535),
   maxPlaylistTracks: 200,
+  /** show the song under the name of the voice channel */
+  voiceStatus: bool('VOICE_STATUS', true),
+  /** another emoji for it, e.g. <a:name:id> of a server emoji, instead of assets/playing.gif */
+  voiceStatusEmoji: process.env.VOICE_STATUS_EMOJI?.trim() ?? '',
   /** address of the web player: WEB_URL, or what the host says about itself */
   webUrl: webUrl(),
   /** true = anybody with the address may search and listen in the browser; Discord always needs /web */
   webPublic: bool('WEB_PUBLIC', false),
   webTier: ['efficient', 'high'].includes(process.env.WEB_QUALITY?.trim() ?? '') ? process.env.WEB_QUALITY!.trim() : 'high',
+  /** where the bot remembers what a server listens to (for recommendations) */
+  dataDir: process.env.DATA_DIR?.trim() || path.join(__dirname, '..', 'data'),
   /** country of the album charts and the album search */
   webCountry: /^[a-z]{2}$/i.test(process.env.WEB_COUNTRY?.trim() ?? '') ? process.env.WEB_COUNTRY!.trim().toLowerCase() : 'th',
   webCacheMb: int('WEB_CACHE_MB', 96, 16, 4096),

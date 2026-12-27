@@ -27,6 +27,10 @@ export interface PlayerHost {
   sendVoiceState(guildId: string, channelId: string | null): void;
   say(channelId: string | null, text: string): void;
   announce(player: GuildPlayer): void;
+  /** the song, pause or voice channel may have changed */
+  changed(player: GuildPlayer): void;
+  /** the bot is about to leave */
+  leaving(guildId: string): Promise<void>;
   removePlayer(guildId: string): void;
   log(msg: string): void;
 }
@@ -130,6 +134,7 @@ export class GuildPlayer {
     }
     this.sessionId = d.session_id;
     this.voiceChannelId = d.channel_id;
+    if (this.current) this.host.changed(this);
     this.trySendVoice();
   }
 
@@ -196,6 +201,7 @@ export class GuildPlayer {
     this.posAt = Date.now();
     this.applyQueue(v.queue);
     if (this.current) this.cancelIdle();
+    this.host.changed(this);
   }
 
   private applyQueue(q: QueueView): void {
@@ -505,6 +511,7 @@ export class GuildPlayer {
     if (this.aloneTimer) clearTimeout(this.aloneTimer);
     this.waiters.forEach((w) => w.fail(new Error('The player was closed.')));
     this.waiters = [];
+    await this.host.leaving(this.guildId);
     try {
       await this.host.node.destroyPlayer(this.guildId);
     } catch {
