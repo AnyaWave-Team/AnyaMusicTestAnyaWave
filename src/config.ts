@@ -78,5 +78,7 @@ export const config = {
   /** true = anybody with the address may search and listen in the browser; Discord always needs /web */
   webPublic: bool('WEB_PUBLIC', false),
   webTier: ['efficient', 'high'].includes(process.env.WEB_QUALITY?.trim() ?? '') ? process.env.WEB_QUALITY!.trim() : 'high',
+  /** country of the album charts and the album search */
+  webCountry: /^[a-z]{2}$/i.test(process.env.WEB_COUNTRY?.trim() ?? '') ? process.env.WEB_COUNTRY!.trim().toLowerCase() : 'th',
   webCacheMb: int('WEB_CACHE_MB', 96, 16, 4096),
 };

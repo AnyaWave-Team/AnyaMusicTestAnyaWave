@@ -5,6 +5,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import type { Guild, VoiceBasedChannel } from 'discord.js';
+import { albumLink, albumOf, searchAlbums, shelves } from './albums';
 import { toIdentifier, tuneIn, type Ctx } from './commands';
 import { config, SOURCES } from './config';
 import type { LoadResult, Track } from './node';
@@ -277,11 +278,12 @@ export function startWeb(host: WebHost): { close(): void } {
     const list = ids.map(trackById);
     if (!list.length) throw new HttpError(400, 'ไม่ได้เลือกเพลง');
     const now = body.now === true;
+    const next = now || body.next === true;
     const p = ctx.ensurePlayer(s.guildId, s.channelId);
     await p.join(voice.id);
     const first = list[0]!;
     if (list.length === 1 && first.info.isStream) return { position: await tuneIn(p, first, s.userId, now) };
-    const position = await p.add(list.map((t) => makeEntry(t, s.userId)), now ? 'next' : 'end');
+    const position = await p.add(list.map((t) => makeEntry(t, s.userId)), next ? 'next' : 'end');
     if (now && position !== 0) {
       await p.skip();
       return { position: 0 };
@@ -352,7 +354,7 @@ export function startWeb(host: WebHost): { close(): void } {
         last = text;
       }
     };
-    const timer = setInterval(tick, 700);
+    const timer = setInterval(tick, 400);
     req.on('close', () => clearInterval(timer));
     tick();
   };
@@ -373,6 +375,16 @@ export function startWeb(host: WebHost): { close(): void } {
       case 'empty': return { title: null, tracks: [] };
       case 'error': throw new HttpError(502, `แหล่งเพลงตอบกลับว่า: ${r.data.message.replace(/^HTTP \d+: /, '')}`, 'source');
     }
+  };
+
+  /** every song of an album, looked up by AnyaWave like a pasted link */
+  const album = async (ctx: Ctx, id: string) => {
+    const link = albumLink(id);
+    if (!link) throw new HttpError(404, 'ไม่พบอัลบั้มนี้');
+    const r = await ctx.node.loadTracks(link);
+    if (r.loadType === 'error') throw new HttpError(502, `เปิดอัลบั้มไม่ได้: ${r.data.message.replace(/^HTTP \d+: /, '')}`, 'source');
+    if (r.loadType !== 'playlist' || !r.data.tracks.length) throw new HttpError(404, 'อัลบั้มนี้ไม่มีเพลงที่เปิดได้');
+    return { id, title: r.data.info.name.replace(/ - (Single|EP)$/i, ''), tracks: r.data.tracks.slice(0, config.maxPlaylistTracks).map(trackView) };
   };
 
   // ---------------------------------------------------------------- sound
@@ -454,7 +466,7 @@ export function startWeb(host: WebHost): { close(): void } {
         ETag: f.etag,
         'Cache-Control': p.startsWith('/fonts/') ? 'public, max-age=31536000, immutable' : 'no-cache',
         'Content-Type': f.type,
-        'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: data: https://*.mzstatic.com https://*.dzcdn.net; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       };
       if (req.headers['if-none-match'] === f.etag) {
         res.writeHead(304, head);
@@ -523,8 +535,33 @@ export function startWeb(host: WebHost): { close(): void } {
         return;
       case 'GET /api/search': {
         const { session, key } = listener(req);
-        limit(`search:${key}`, 30);
+        limit(`search:${key}`, 60);
         json(res, 200, await search(ready(), url.searchParams.get('q') ?? '', url.searchParams.get('source') ?? '', !session));
+        return;
+      }
+      case 'GET /api/albums': {
+        const { key } = listener(req);
+        limit(`search:${key}`, 60);
+        const q = (url.searchParams.get('q') ?? '').trim();
+        json(res, 200, { albums: q && !/^[a-z]+:/i.test(q) ? await searchAlbums(q) : [] });
+        return;
+      }
+      case 'GET /api/home':
+        listener(req);
+        json(res, 200, { shelves: await shelves() });
+        return;
+      case 'GET /api/album': {
+        const { key } = listener(req);
+        limit(`search:${key}`, 60);
+        json(res, 200, await album(ready(), url.searchParams.get('id') ?? ''));
+        return;
+      }
+      case 'GET /api/album-of': {
+        const { key } = listener(req);
+        limit(`search:${key}`, 60);
+        const id = await albumOf(trackById(url.searchParams.get('track')));
+        if (!id) throw new HttpError(404, 'หาอัลบั้มของเพลงนี้ไม่เจอ ลองค้นหาชื่ออัลบั้มแทน');
+        json(res, 200, { id });
         return;
       }
       case 'GET /api/discord/events':
@@ -540,7 +577,7 @@ export function startWeb(host: WebHost): { close(): void } {
       case 'POST /api/discord/action': {
         const s = member(req);
         const body = await readBody(req);
-        limit(`action:${s.userId}`, 120);
+        limit(`action:${s.userId}`, 300);
         await discordAction(ready(), s, body);
         json(res, 200, {});
         return;
