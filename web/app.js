@@ -82,6 +82,17 @@ class Here {
     this.warmed = null;
     this.p.load(track.id, track);
     this.changed();
+    if (track.live) return;
+    remember(track.author);
+    if (!track.length) {
+      // the charts do not say how long a song is
+      api(`song?${new URLSearchParams({ id: track.id })}`).then(({ length }) => {
+        track.length = length;
+        if (this.current !== track) return;
+        this.p.know(length);
+        this.changed();
+      }, () => {});
+    }
   }
 
   /**
@@ -199,7 +210,9 @@ class Discord {
     this.loading = true;
     this.changed();
     try {
-      return (await api('discord/play', { ids: tracks.map((t) => t.id), now: how === 'now', next: how === 'next' })).position;
+      const r = await api('discord/play', { ids: tracks.map((t) => t.id), now: how === 'now', next: how === 'next' });
+      this.following = r.following ?? 0;
+      return r.position;
     } finally {
       this.loading = false;
       this.changed();
@@ -252,7 +265,9 @@ let route = { name: 'home', id: null };
 let dragging = false; // a finger is on the position slider
 let found = { q: '', songs: null, albums: null, title: null, note: '', albumNote: '' };
 let filter = 'all';
-let shelves = null;
+let feed = { nodes: [], next: '', heard: null }; // the start page as far as it was scrolled
+let discover = null; // the search page before anything is typed
+const mixes = new Map(); // id -> { title, tracks }
 const albums = new Map(); // id -> { id, title, tracks } once opened
 let saved = store.get('saved', []);
 let recent = store.get('recent', []);
@@ -400,9 +415,12 @@ const block = (title, ...kids) => node('section', { className: 'block' }, title 
 const note = (text) => node('p', { className: 'note', textContent: text });
 const known = new Map(); // what a card already told about an album that is not open yet
 
-/** a list of songs. `album` = numbers instead of covers, and a song goes on with the ones after it */
-function rows(tracks, { album = false, queue = false } = {}) {
-  return node('ol', { className: album ? 'rows numbered' : 'rows' }, ...tracks.map((t, i) => {
+/** the album or list that is open, so its play button knows that it is playing */
+const source = () => (route.name === 'mix' ? `mix-${route.id}` : route.id);
+
+/** a list of songs. `album` = numbers instead of covers; `chain` = a song goes on with the ones after it */
+function rows(tracks, { album = false, queue = false, chain = album, strip = false } = {}) {
+  return node('ol', { className: `rows${album ? ' numbered' : ''}${strip ? ' strip' : ''}` }, ...tracks.map((t, i) => {
     const pick = node('button', { className: 'pick' },
       album ? node('i', { textContent: i + 1 }) : cover(artOf(t)),
       node('span', {}, node('b', { textContent: t.title }), node('small', { textContent: t.author })),
@@ -410,7 +428,7 @@ function rows(tracks, { album = false, queue = false } = {}) {
     pick.onclick = () => {
       if (queue) return attempt(() => out.jump(t));
       // the queue in Discord belongs to everybody: there one tap adds one song, not the rest of the album
-      return start((album && out === here ? tracks.slice(i) : [t]).map((x) => ({ ...x, from: route.id })), 'now', album);
+      return start((chain && out === here ? tracks.slice(i) : [t]).map((x) => ({ ...x, from: source() })), 'now', chain);
     };
     const side = node('button', { className: 'icon', ariaLabel: queue ? `เอา ${t.title} ออกจากคิว` : `ต่อคิว ${t.title}` }, icon(queue ? 'close' : 'add'));
     side.onclick = async () => {
@@ -441,15 +459,16 @@ async function start(tracks, how, album = false) {
   const job = out.play(tracks, how, album);
   const position = await attempt(() => job);
   if (position === undefined) return false;
-  if (position > 0) toast(tracks.length > 1 ? `เพิ่ม ${tracks.length} เพลงเข้าคิวแล้ว` : how === 'next' ? 'จะเล่นเป็นเพลงถัดไป' : `ต่อคิวลำดับที่ ${position}`);
+  if (out === discord && discord.following) toast(`เพลงแรกมาแล้ว อีก ${discord.following} เพลงจะทยอยเข้าคิวให้`);
+  else if (position > 0) toast(tracks.length > 1 ? `เพิ่ม ${tracks.length} เพลงเข้าคิวแล้ว` : how === 'next' ? 'จะเล่นเป็นเพลงถัดไป' : `ต่อคิวลำดับที่ ${position}`);
   return true;
 }
 
 // ------------------------------------------------------------------ pages
-function headOf({ title, art, tracks, id }) {
+function headOf({ title, art, tracks, id, from = id }) {
   const artists = [...new Set(tracks.map((t) => t.author))];
   const info = known.get(id);
-  const artist = info?.artist || (artists.length === 1 ? artists[0] : 'ศิลปินหลายคน');
+  const artist = info?.artist || (artists.length === 1 ? artists[0] : artists.length > 6 && !id ? artists.slice(0, 4).join(', ') + ' และอื่น ๆ' : 'ศิลปินหลายคน');
   const minutes = Math.round(tracks.reduce((s, t) => s + t.length, 0) / 60000);
   const time = minutes >= 60 ? `${Math.floor(minutes / 60)} ชม. ${minutes % 60} นาที` : `${minutes} นาที`;
   const me_ = { id, title, artist, art };
@@ -468,10 +487,10 @@ function headOf({ title, art, tracks, id }) {
     };
   }
   const play = node('button', { className: 'play', ariaLabel: 'เล่นทั้งหมด' }, icon('play'));
-  if (id) play.dataset.from = id;
-  play.onclick = () => (id && out === here && here.current?.from === id ? attempt(() => here.toggle()) : start(tracks.map((t) => ({ ...t, from: id })), 'now', true));
+  if (from) play.dataset.from = from;
+  play.onclick = () => (from && out === here && here.current?.from === from ? attempt(() => here.toggle()) : start(tracks.map((t) => ({ ...t, from })), 'now', true));
   const mixed = node('button', { className: 'icon', ariaLabel: 'สุ่มเล่นทั้งหมด' }, icon('shuffle'));
-  mixed.onclick = () => start(shuffled(tracks).map((t) => ({ ...t, from: id })), 'now', true);
+  mixed.onclick = () => start(shuffled(tracks).map((t) => ({ ...t, from })), 'now', true);
   const add = node('button', { className: 'text' }, icon('add'), 'ต่อคิวทั้งหมด');
   add.onclick = () => start(tracks, 'end');
   if (id) {
@@ -484,22 +503,127 @@ function headOf({ title, art, tracks, id }) {
   ];
 }
 
+/** one piece of the start page */
+function feedBlock(b) {
+  if (b.type === 'albums') return block(b.title, node('div', { className: 'shelf' }, ...b.albums.map(albumCard)));
+  const e = block('', node('a', { className: 'title', href: `#/mix/${b.mix}` }, node('h2', { textContent: b.title }), node('span', { textContent: 'ดูทั้งหมด' })), rows(b.songs, { chain: true, strip: true }));
+  return e;
+}
+
+/**
+ * The end of a page that goes on: loads the next piece a good while before it comes into view.
+ * load() gives { fresh: elements, more: is there anything after them, into: where they go (default: before the end) }
+ */
+let watcher = null;
+function endless(load, more) {
+  const end = node('div', { className: 'end' });
+  if (!more) return end;
+  end.append(node('span', { className: 'dots', ariaLabel: 'กำลังโหลดเพิ่ม' }, node('i'), node('i'), node('i')));
+  watcher?.disconnect();
+  let busy = false;
+  const w = watcher = new IntersectionObserver(async ([x]) => {
+    if (!x.isIntersecting || busy) return;
+    busy = true;
+    try {
+      const { fresh, more: on, into } = await load();
+      await moving;
+      if (end.isConnected) {
+        if (into) into.append(...fresh); else end.before(...fresh);
+        mark();
+        reveal(fresh);
+      }
+      if (!on) { w.disconnect(); end.replaceChildren(); }
+    } catch (e) {
+      w.disconnect();
+      if (end.isConnected) end.replaceChildren(note(e.message), node('button', { className: 'text', textContent: 'โหลดต่อ', onclick: () => { end.replaceWith(endless(load, true)); } }));
+      return;
+    }
+    busy = false;
+    if (end.isConnected && watcher === w) { w.unobserve(end); w.observe(end); } // still in view? then go on
+  }, { root: $('main'), rootMargin: '0px 0px 1400px' });
+  w.observe(end);
+  return end;
+}
+function reveal(elements) {
+  if (still.matches) return;
+  elements.forEach((e, i) => e.animate([{ opacity: 0, translate: '0 26px' }, {}], { duration: 460, delay: Math.min(i, 8) * 45, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }));
+}
+
+/** the search page before anything is typed: what this server plays, what it may like, and every genre */
+function discoverPage() {
+  const parts = [];
+  const words = store.get('searches', []);
+  if (words.length) {
+    parts.push(block('ค้นหาล่าสุด', node('div', { className: 'chips wrap' }, ...words.map((q) => node('button', { textContent: q, onclick: () => { $('q').value = q; search(); } })))));
+  }
+  if (!discover || Date.now() - discover.at > 180_000) {
+    const old = discover;
+    discover = { at: Date.now(), data: old?.data ?? null, nodes: [], next: 0, personal: false };
+    const mine = discover;
+    api('discover').then((r) => { mine.data = r; }, (e) => { mine.data ??= { server: me.server, often: [], genres: [] }; mine.at = 0; if (!old) toast(e.message, 'alert'); })
+      .then(async () => { await moving; if (route.name === 'search' && !found.q && discover === mine) { show(); if (!old) enter(); } });
+  }
+  const d = discover;
+  if (!d.data) return [...parts, note('กำลังหาเพลงแนะนำ')];
+  const { server, often, genres } = d.data;
+  if (often.length) parts.push(block(`เล่นบ่อยใน ${server ?? 'เซิร์ฟเวอร์นี้'}`, rows(often, { chain: true, strip: true })));
+  if (genres.length) {
+    parts.push(block('เลือกตามแนวเพลง', node('div', { className: 'tiles' }, ...genres.map((g) => node('a', { className: 'tile', href: `#/mix/${g.id}` }, node('b', { textContent: g.title }), cover(g.art))))));
+  }
+  const list = node('ol', { className: 'rows' }, ...d.nodes);
+  const why = note('');
+  const explain = () => { why.textContent = d.personal ? 'เลือกจากเพลงที่เซิร์ฟเวอร์นี้เปิดบ่อย' : server ? 'ตอนนี้เป็นเพลงฮิตก่อน ยิ่งเปิดเพลงใน Discord รายการนี้จะยิ่งตรงใจเซิร์ฟเวอร์' : 'เพลงฮิตตอนนี้'; };
+  if (d.nodes.length) explain();
+  const section = block(server ? `แนะนำสำหรับ ${server}` : 'แนะนำสำหรับคุณ', why, list);
+  return [...parts, section, endless(() => (d.busy ??= (async () => {
+    const r = await api(`picks?at=${d.next}`);
+    d.next = r.next;
+    if (!d.nodes.length) { d.personal = r.personal; explain(); }
+    const have = new Set(d.nodes.map((n) => n.dataset.id));
+    const fresh = [...rows(r.songs.filter((s) => !have.has(s.id)), { chain: true }).children];
+    d.nodes.push(...fresh);
+    return { fresh, more: r.next !== null, into: list };
+  })().finally(() => { d.busy = null; })), d.next !== null)];
+}
+
+/** the artists heard in this browser, for "because you listen to ..." */
+function remember(author) {
+  const name = author?.split(/\s*(?:,|&|\/| feat\.? )/i)[0].trim();
+  if (name) store.set('heard', [name, ...store.get('heard', []).filter((x) => x !== name)].slice(0, 6));
+}
+
 const pages = {
   home() {
     const parts = [];
     if (recent.length) {
       parts.push(block('เปิดล่าสุด', node('div', { className: 'quick' }, ...recent.slice(0, 6).map((a) => node('a', { href: `#/album/${a.id}`, onclick: () => { known.set(a.id, a); } }, cover(a.art), node('b', { textContent: a.title }))))));
     }
-    if (!shelves) {
-      parts.push(note('กำลังโหลดอัลบั้มฮิต'));
-      api('home').then((r) => { shelves = r.shelves; }, () => { shelves = []; }).then(() => { if (route.name === 'home') { show(); enter(); } });
-    } else if (!shelves.length) parts.push(block('เริ่มจากค้นหา', note('พิมพ์ชื่อเพลง ศิลปิน หรืออัลบั้มในช่องค้นหา หรือวางลิงก์จาก Spotify, Apple Music, YouTube และอื่น ๆ')));
-    else for (const s of shelves) parts.push(block(s.title, node('div', { className: 'shelf' }, ...s.albums.map(albumCard))));
-    return parts;
+    feed.heard ??= store.get('heard', []).join('|');
+    // `busy`: the page may be left and opened again while a piece is on its way
+    return [...parts, ...feed.nodes, endless(() => (feed.busy ??= (async () => {
+      const r = await api(`feed?${new URLSearchParams({ at: feed.next, heard: feed.heard })}`);
+      feed.next = r.next;
+      const fresh = r.blocks.map(feedBlock);
+      feed.nodes.push(...fresh);
+      return { fresh, more: !!r.next };
+    })().finally(() => { feed.busy = null; })), feed.next !== null)];
+  },
+
+  mix() {
+    const { id } = route;
+    const m = mixes.get(id);
+    if (m) return [...headOf({ title: m.title, art: artOf(m.tracks[0]), tracks: m.tracks, id: null, from: `mix-${id}` }), rows(m.tracks, { chain: true })];
+    api(`mix?${new URLSearchParams({ id })}`).then((r) => { mixes.set(id, r); }, (e) => e).then(async (e) => {
+      await moving;
+      if (route.name !== 'mix' || route.id !== id) return;
+      show(e instanceof Error ? e.message : '');
+      enter();
+    });
+    return [note('กำลังรวมเพลง')];
   },
 
   search() {
-    if (!found.q) return [block('ค้นหา', note('พิมพ์ชื่อเพลง ศิลปิน หรืออัลบั้ม หรือวางลิงก์เพลง อัลบั้ม และเพลย์ลิสต์'))];
+    if (!found.q) return discoverPage();
     if (found.title && found.songs) return [...headOf({ title: found.title, art: artOf(found.songs[0]), tracks: found.songs, id: null }), rows(found.songs, { album: true })];
     const chip = (name, text) => node('button', { textContent: text, ariaPressed: String(filter === name), onclick: () => { filter = name; show(); } });
     const parts = [node('div', { className: 'chips' }, chip('all', 'ทั้งหมด'), chip('albums', 'อัลบั้ม'), chip('songs', 'เพลง'))];
@@ -547,7 +671,7 @@ const pages = {
 
 let shown = '';
 function show(problem = '') {
-  document.body.dataset.view = route.name;
+  document.body.dataset.view = route.name === 'mix' ? 'album' : route.name; // both are a head and a list
   for (const a of all('.tabs a')) {
     if (a.dataset.tab === route.name) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
@@ -589,7 +713,7 @@ let moving = Promise.resolve();
 function go() {
   if (location.hash.startsWith('#login=')) return void boot();
   const [, name = '', id = null] = location.hash.split('/');
-  const to = { name: name in pages && (name !== 'album' || /^[\w-]+$/.test(id ?? '')) ? name : 'home', id };
+  const to = { name: name in pages && ((name !== 'album' && name !== 'mix') || /^[\w-]+$/.test(id ?? '')) ? name : 'home', id };
   const from = route;
   openFull(false);
   closeMenu();
@@ -649,6 +773,7 @@ function search() {
   if (!q) return;
   const turn = ++searching;
   const link = /^[a-z]+:\S/i.test(q);
+  if (!link) store.set('searches', [q, ...store.get('searches', []).filter((x) => x !== q && !q.startsWith(x))].slice(0, 8));
   found = { q, songs: null, albums: link ? [] : null, title: null, note: link ? 'กำลังเปิดลิงก์' : 'กำลังค้นหาเพลง', albumNote: '' };
   if (link) filter = 'all';
   const update = () => { if (turn === searching && route.name === 'search') { show(); enter(); } };
@@ -673,6 +798,11 @@ $('search').onsubmit = (e) => { e.preventDefault(); $('q').blur(); search(); };
 $('q').oninput = () => {
   clearTimeout(typing);
   const q = $('q').value.trim();
+  if (!q && found.q) {
+    searching++;
+    found = { q: '', songs: null, albums: null, title: null, note: '', albumNote: '' };
+    if (route.name === 'search') { show(); enter(); }
+  }
   if (q.length >= 3 && q !== found.q) typing = setTimeout(search, /^https?:/.test(q) ? 200 : 900);
 };
 $('source').onchange = () => { store.set('source', $('source').value); search(); };
@@ -712,6 +842,11 @@ $('menu').onkeydown = (e) => {
 };
 
 async function openAlbumOf(t) {
+  if (typeof t.album === 'string') {
+    openFull(false);
+    location.hash = `#/album/${t.album}`;
+    return;
+  }
   toast('กำลังหาอัลบั้มของเพลงนี้', 'disc');
   const { id } = await api(`album-of?${new URLSearchParams({ track: t.id })}`);
   island.hush();
@@ -735,6 +870,31 @@ function deviceMenu(from) {
 }
 
 // ------------------------------------------------------------------ the player
+/** a name that is too long for its line runs to its end and back, instead of being cut off */
+const fits = new ResizeObserver((list) => list.forEach((x) => fit(x.target.matches('.runner') ? x.target.parentElement : x.target)));
+function fit(e) {
+  const over = e.firstElementChild ? e.firstElementChild.offsetWidth - e.clientWidth : 0;
+  e.classList.toggle('run', over > 2);
+  if (over <= 2) return;
+  e.style.setProperty('--over', `${-over}px`);
+  e.style.setProperty('--time', `${Math.max(5, over / 24 + 3.5).toFixed(1)}s`);
+}
+function runText(e, text) {
+  let s = e.firstElementChild;
+  if (!s) {
+    s = node('span', { className: 'runner' });
+    e.replaceChildren(s);
+    fits.observe(e);
+    fits.observe(s);
+  }
+  if (s.textContent === text) return;
+  s.textContent = text;
+  s.style.animation = 'none'; // from the beginning again
+  void s.offsetWidth;
+  s.style.animation = '';
+  fit(e);
+}
+
 function where() {
   const s = discord.s;
   if (discord.error) return discord.error;
@@ -757,10 +917,10 @@ function draw() {
   for (const e of all('[data-title]')) {
     const text = c?.title ?? 'ยังไม่ได้เลือกเพลง';
     if (e.textContent === text) continue;
-    e.textContent = text;
+    runText(e, text);
     if (e.tagName === 'H1' && !still.matches) e.animate([{ opacity: 0, translate: `${direction * 40}px 0`, filter: 'blur(6px)' }, {}], { duration: 420, easing: 'cubic-bezier(.2,.9,.25,1)' });
   }
-  for (const e of all('[data-artist]')) e.textContent = out === discord && !discord.s?.together ? where() : c?.author ?? '';
+  for (const e of all('[data-artist]')) runText(e, out === discord && !discord.s?.together ? where() : c?.author ?? '');
   for (const e of all('[data-cover]')) fillCover(e, artOf(c));
   const act = (name, fn) => { for (const b of all(`[data-act="${name}"]`)) fn(b); };
   act('play', (b) => {
@@ -959,7 +1119,7 @@ addEventListener('keydown', (e) => {
 function mediaKeys(c) {
   const ms = navigator.mediaSession;
   if (!ms || out !== here) return;
-  if (ms.metadata?.title !== c?.title || !c) ms.metadata = c ? new MediaMetadata({ title: c.title, artist: c.author, album: 'AnyaWave', artwork: c.art ? [{ src: `${location.origin}/api/art/${c.id}`, sizes: '512x512' }] : [] }) : null;
+  if (ms.metadata?.title !== c?.title || !c) ms.metadata = c ? new MediaMetadata({ title: c.title, artist: c.author, album: 'AnyaWave', artwork: c.art ? [{ src: new URL(artOf(c), location.origin).href, sizes: '512x512' }] : [] }) : null;
   ms.playbackState = !c ? 'none' : here.paused ? 'paused' : 'playing';
   try {
     if (here.length && !c?.live) ms.setPositionState({ duration: here.length, position: Math.min(here.position, here.length), playbackRate: 1 });

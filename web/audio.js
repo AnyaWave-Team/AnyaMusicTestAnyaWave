@@ -88,6 +88,19 @@ export class Player extends EventTarget {
     this.play();
   }
 
+  /** the length, when it became known only after the start */
+  know(ms) {
+    const run = this.run;
+    if (!run || !ms) return;
+    run.length = ms / 1000;
+    const set = () => {
+      if (this.run !== run || run.ms?.readyState !== 'open' || !run.sb) return;
+      if (run.sb.updating) run.sb.addEventListener('updateend', set, { once: true });
+      else if (!(run.ms.duration >= run.length)) run.ms.duration = run.length;
+    };
+    set();
+  }
+
   play() {
     if (!this.own && this.level < 1) this.volume = this.level;
     void this.context?.resume();
