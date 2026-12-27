@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>AnyaWave</title>
+<meta name="description" content="ค้นหาเพลง ฟังในเบราว์เซอร์ หรือสั่งเล่นในห้องเสียง Discord">
+<meta name="theme-color" content="#1c22c9">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/bai-jamjuree-thai-700-italic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.6v14.8a1 1 0 0 0 1.5.9l12-7.4a1 1 0 0 0 0-1.8l-12-7.4A1 1 0 0 0 7 4.6Z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 4h4.4v16H6zM13.6 4H18v16h-4.400z"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 5.2v13.600a1 1 0 0 0 1.5.8L16 13v6h2.600V5H16v6L6.5 4.400a1 1 0 0 0-1.5.800Z"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 5.2v13.600a1 1 0 0 1-1.5.8L8 13v6H5.400V5H8v6l9.5-6.600a1 1 0 0 1 1.5.800Z"/></symbol>
+  <symbol id="i-shuffle" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 7h3.500c5 0 5.5 10 10.5 10h4M3 17h3.500c1.7 0 2.8-1.1 3.7-2.600M13.5 9.300C14.4 7.9 15.4 7 17 7h4M18 4l3 3-3 3M18 14l3 3-3 3"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 11V9.500A3.5 3.5 0 0 1 7.5 6H20M17 3l3 3-3 3M20 13v1.500a3.5 3.5 0 0 1-3.5 3.500H4M7 21l-3-3 3-3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M10.5 17.500a7 7 0 1 0 0-14 7 7 0 0 0 0 14ZM15.7 15.7 21 21"/></symbol>
+  <symbol id="i-add" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m5 12.5 4.5 4.500L19 7.5"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h9"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 19V5L7.5 9.500Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M15.5 9a4 4 0 0 1 0 6M18 6.500a7.5 7.5 0 0 1 0 11"/></symbol>
+</svg>
+
+<canvas id="sea" aria-hidden="true"></canvas>
+
+<header>
+  <a class="brand" href="/" aria-label="AnyaWave หน้าแรก">
+    <svg viewBox="30 285 950 705" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M40 981 516 318Q534 294 562 294H762Q786 294 791 318L909 754H680Q645 754 612 764L382 829Q372 832 367 841L283 960Q268 981 245 981ZM624 462 465 687H685ZM449 934 610 831Q643 810 680 810H925L971 981H727L717 940Q715 934 706 934Z"/></svg>
+    <span>AnyaWave</span>
+  </a>
+  <div class="switch" id="outputs" role="radiogroup" aria-label="เล่นเพลงที่ไหน" hidden>
+    <button role="radio" data-out="here" aria-checked="true">ฟังที่นี่</button>
+    <button role="radio" data-out="discord" aria-checked="false"><span>ห้องเสียง </span>Discord</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="panel" aria-label="ค้นหาและคิวเพลง">
+    <form id="search" role="search" hidden>
+      <svg aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="q" type="search" name="q" placeholder="ชื่อเพลงหรือลิงก์" aria-label="ค้นหาเพลง" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" maxlength="500">
+      <select id="source" aria-label="ค้นหาจาก"></select>
+    </form>
+    <div class="gate" id="gate" hidden>
+      <h1>พิมพ์ <kbd>/web</kbd> ใน Discord</h1>
+      <p id="gate-text">บอทจะส่งลิงก์ส่วนตัวให้คุณ กดแล้วเริ่มค้นหาและเล่นเพลงได้เลย</p>
+    </div>
+    <div class="sheet" id="sheet" hidden>
+      <div class="sheet-head">
+        <h2 id="sheet-title"></h2>
+        <button class="text" id="play-all" hidden>เล่นทั้งหมด</button>
+        <button class="text" id="add-all" hidden>เพิ่มทั้งหมด</button>
+        <button class="icon" id="sheet-close" aria-label="ปิดรายการ"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <p class="note" id="note" role="status"></p>
+      <ol id="list"></ol>
+    </div>
+  </section>
+
+  <section class="dock" id="dock" aria-label="เครื่องเล่น" hidden>
+    <p class="where" id="where"></p>
+    <div class="names">
+      <h1 id="title">เลือกเพลงแรกของคุณ</h1>
+      <p id="artist"></p>
+    </div>
+    <div class="line" id="line">
+      <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="ตำแหน่งในเพลง" disabled>
+      <span id="now">0:00</span><span id="total">0:00</span>
+    </div>
+    <div class="keys">
+      <button class="icon" id="shuffle" aria-label="สลับคิว"><svg><use href="#i-shuffle"/></svg></button>
+      <button class="icon" id="prev" aria-label="เพลงก่อนหน้า"><svg><use href="#i-prev"/></svg></button>
+      <button class="play" id="play" aria-label="เล่น"><svg><use href="#i-play"/></svg></button>
+      <button class="icon" id="next" aria-label="เพลงถัดไป"><svg><use href="#i-next"/></svg></button>
+      <button class="icon" id="loop" aria-label="เล่นซ้ำ: ปิด"><svg><use href="#i-loop"/></svg><i hidden>1</i></button>
+    </div>
+    <div class="more">
+      <label id="volume-box"><svg aria-hidden="true"><use href="#i-volume"/></svg><input type="range" id="volume" min="0" max="100" value="100" aria-label="ระดับเสียง"></label>
+      <button class="text" id="queue"><svg aria-hidden="true"><use href="#i-queue"/></svg>คิว <b id="queue-count">0</b></button>
+    </div>
+  </section>
+</main>
+<div id="toast" role="alert"></div>
+</body>
+</html>
