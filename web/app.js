@@ -26,15 +26,14 @@ async function api(path, body) {
   return data;
 }
 
-let toastTimer;
-function toast(text) {
+/** every message comes out of the island; the hidden #toast tells it to screen readers */
+function toast(text, icon) {
+  $('toast').textContent = '';
   $('toast').textContent = text;
-  $('toast').classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4500);
+  island.say(text, icon ?? 'check');
 }
 const attempt = async (job) => {
-  try { return await job(); } catch (e) { toast(e.message); return undefined; }
+  try { return await job(); } catch (e) { toast(e.message, 'alert'); return undefined; }
 };
 
 // ------------------------------------------------------------------ playing in this browser
@@ -60,7 +59,7 @@ class Here {
     on('timeupdate', () => this.prepare());
     on('fail', (e) => {
       this.loading = false;
-      toast(e.detail.message);
+      toast(e.detail.message, 'alert');
       // carry on with the next song, but do not run through a whole broken queue
       if (e.detail.code === 'audio' && this.queue.length && ++this.failures < 3) {
         this.current = null; // not worth going back to
@@ -262,6 +261,7 @@ const scene = (() => {
   try {
     const s = new Scene($('waves'), (row) => out === here && here.p.spectrum(row));
     if (!s.gl) $('waves').classList.add('off');
+    s.onframe = pulse;
     return s;
   } catch (e) {
     console.error(e);
@@ -269,6 +269,80 @@ const scene = (() => {
     return null;
   }
 })();
+
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const bars = document.getElementsByClassName('eq');
+let beat = 0;
+/** what moves with every frame of the music: the little bars and the cover of the big player */
+function pulse(heard, notes, loud, kick) {
+  for (const eq of bars) {
+    if (eq.classList.contains('live') !== heard) {
+      eq.classList.toggle('live', heard);
+      if (!heard) for (const i of eq.children) i.style.scale = '';
+    }
+    if (heard) for (let i = 0; i < eq.children.length; i++) eq.children[i].style.scale = `1 ${(0.16 + 0.84 * Math.min(1, Math.sqrt(notes[1 + i * 4]) * 1.05)).toFixed(3)}`;
+  }
+  const b = heard ? Math.max(kick, loud * 0.8) : 0;
+  beat += (b - beat) * (b > beat ? 0.6 : 0.16);
+  if (!$('full').hidden) $('stage').style.setProperty('--beat', beat.toFixed(3));
+}
+
+// ------------------------------------------------------------------ the island
+const island = {
+  open: false,
+  note: null,
+  song: null,
+  say(text, name, ms = 2600 + text.length * 25) {
+    const n = $('island-note');
+    n.children[0].hidden = name !== 'song';
+    n.children[1].style.display = name === 'song' ? 'none' : '';
+    if (name !== 'song') use(n.children[1], name);
+    n.children[2].textContent = text;
+    this.note = { w: Math.max(128, n.offsetWidth), h: Math.max(38, n.offsetHeight) };
+    this.open = false;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.hush(), ms);
+    this.draw();
+  },
+  hush() { this.note = null; this.draw(); },
+  set(open) {
+    if (open === this.open) return;
+    this.open = open;
+    this.note = null;
+    this.draw();
+    if (open) this.wake();
+    else clearTimeout(this.sleep);
+  },
+  /** left alone it closes by itself */
+  wake() {
+    clearTimeout(this.sleep);
+    this.sleep = setTimeout(() => this.set(false), 7000);
+  },
+  draw() {
+    const el = $('island');
+    const c = out.current;
+    const state = this.note ? 'note' : !c || !$('full').hidden || !me.canListen ? 'off' : this.open ? 'open' : 'mini';
+    if (state === 'off') this.open = false;
+    if (state === 'note') { el.style.setProperty('--w', `${this.note.w}px`); el.style.setProperty('--h', `${this.note.h}px`); } else { el.style.removeProperty('--w'); el.style.removeProperty('--h'); }
+    el.dataset.state = state;
+    $('island-body').inert = state !== 'open';
+    $('island-open').inert = state !== 'mini';
+    $('island-open').setAttribute('aria-expanded', String(state === 'open'));
+    document.body.classList.toggle('playing', !!c);
+    // a new song introduces itself
+    const id = c && !out.paused && !out.loading ? c.uid ?? c.id : this.song;
+    if (id !== this.song) {
+      const first = this.song === null;
+      this.song = id;
+      if (!first && $('full').hidden && !this.open && !this.note) this.say(c.title, 'song', 2600);
+    }
+  },
+};
+$('island-open').onclick = () => island.set(true);
+$('island-full').onclick = () => openFull(true, $('island-full').querySelector('.cover'));
+$('island').addEventListener('pointermove', () => island.open && island.wake());
+$('island').addEventListener('click', () => { if (island.open) island.wake(); else if (island.note && out.current) island.set(true); });
+document.addEventListener('pointerdown', (e) => { if (island.open && !e.target.closest('#island')) island.set(false); });
 
 // ------------------------------------------------------------------ small building blocks
 const use = (el, name) => el.querySelector('use').setAttribute('href', `#i-${name}`);
@@ -287,14 +361,28 @@ const node = (tag, props = {}, ...kids) => {
 };
 const artOf = (x) => (typeof x?.art === 'string' ? x.art : x?.art ? `/api/art/${x.id}` : null);
 
+let direction = 1; // 1 = to the next song, -1 = back
 function fillCover(box, src) {
   if (box.dataset.src === String(src)) return;
+  const first = box.dataset.src === undefined;
   box.dataset.src = String(src);
-  box.replaceChildren(icon('disc'));
-  if (!src) return;
+  const old = [...box.querySelectorAll('img')];
+  if (!box.querySelector('svg')) box.prepend(icon('disc'));
+  const big = !!box.closest('.stage') && box.className === 'cover';
+  const way = direction;
+  const leave = () => old.forEach((o) => {
+    if (still.matches || first) return o.remove();
+    o.animate(big ? [{}, { translate: `${way * -34}% 0`, scale: 0.82, opacity: 0 }] : [{}, { opacity: 0, scale: 0.9 }], { duration: big ? 380 : 240, easing: 'cubic-bezier(.5,0,.8,.4)', fill: 'forwards' }).finished.then(() => o.remove(), () => o.remove());
+  });
+  if (!src) return leave();
   const img = node('img', { src, alt: '', decoding: 'async' });
-  img.onerror = () => img.remove();
-  box.append(img);
+  img.onerror = () => { img.remove(); leave(); };
+  img.decode().then(() => {
+    if (box.dataset.src !== String(src)) return;
+    leave();
+    box.append(img);
+    if (!still.matches && !first) img.animate(big ? [{ translate: `${way * 70}% 0`, scale: 0.86 }, {}] : [{ opacity: 0, scale: 1.12 }, {}], { duration: big ? 620 : 320, easing: 'cubic-bezier(.2,.9,.25,1)' });
+  }, () => leave());
 }
 function cover(src) {
   const box = node('span', { className: 'cover' }, icon('disc'));
@@ -340,6 +428,8 @@ function rows(tracks, { album = false, queue = false } = {}) {
   }));
 }
 
+const eqBars = () => node('span', { className: 'eq', ariaHidden: 'true' }, node('i'), node('i'), node('i'), node('i'));
+
 const shuffled = (list) => {
   const a = [...list];
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
@@ -371,7 +461,8 @@ function headOf({ title, art, tracks, id }) {
       const had = saved.some((a) => a.id === id);
       saved = had ? saved.filter((a) => a.id !== id) : [me_, ...saved].slice(0, 200);
       store.set('saved', saved);
-      toast(had ? 'เอาออกจากคลังแล้ว' : 'เก็บไว้ในคลังแล้ว');
+      toast(had ? 'เอาออกจากคลังแล้ว' : 'เก็บไว้ในคลังแล้ว', 'heart');
+      heart.firstChild.animate([{ scale: 0.5 }, { scale: 1.45, offset: 0.4 }, { scale: 1 }], { duration: 520, easing: 'ease-out' });
       show();
       drawSaved();
     };
@@ -401,7 +492,7 @@ const pages = {
     }
     if (!shelves) {
       parts.push(note('กำลังโหลดอัลบั้มฮิต'));
-      api('home').then((r) => { shelves = r.shelves; }, () => { shelves = []; }).then(() => route.name === 'home' && show());
+      api('home').then((r) => { shelves = r.shelves; }, () => { shelves = []; }).then(() => { if (route.name === 'home') { show(); enter(); } });
     } else if (!shelves.length) parts.push(block('เริ่มจากค้นหา', note('พิมพ์ชื่อเพลง ศิลปิน หรืออัลบั้มในช่องค้นหา หรือวางลิงก์จาก Spotify, Apple Music, YouTube และอื่น ๆ')));
     else for (const s of shelves) parts.push(block(s.title, node('div', { className: 'shelf' }, ...s.albums.map(albumCard))));
     return parts;
@@ -430,7 +521,12 @@ const pages = {
     if (!a) {
       albums.set(id, {});
       api(`album?${new URLSearchParams({ id })}`).then((r) => albums.set(id, r), (e) => { albums.delete(id); return e; })
-        .then((e) => { if (route.name === 'album' && route.id === id) show(e instanceof Error ? e.message : ''); });
+        .then(async (e) => {
+          await moving; // let the cover land first
+          if (route.name !== 'album' || route.id !== id) return;
+          show(e instanceof Error ? e.message : '');
+          enter();
+        });
     }
     return [node('div', { className: 'head' }, cover(info?.art), node('div', {}, node('h1', { textContent: info?.title ?? 'อัลบั้ม' }), node('p', { textContent: info?.artist ?? '' }))), note('กำลังดึงเพลงทั้งอัลบั้ม')];
   },
@@ -456,7 +552,10 @@ function show(problem = '') {
     if (a.dataset.tab === route.name) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
+  const landed = document.querySelector('#view .head .cover');
   $('view').replaceChildren(...(problem ? [note(problem), node('button', { className: 'text', textContent: 'ลองใหม่', onclick: () => show() })] : pages[route.name]()));
+  const fresh = document.querySelector('#view .head .cover');
+  if (landed && fresh?.querySelector('img') && fresh.querySelector('img').src === landed.querySelector('img')?.src) fresh.replaceWith(landed);
   shown = queueKey();
   mark();
 }
@@ -467,7 +566,17 @@ function mark() {
     use(b, on ? 'pause' : 'play');
     b.ariaLabel = on ? 'หยุดชั่วคราว' : 'เล่นทั้งหมด';
   }
-  for (const li of all('#view .row')) li.classList.toggle('on', li.dataset.id === out.current?.id);
+  for (const li of all('#view .row')) {
+    const on = li.dataset.id === out.current?.id;
+    li.classList.toggle('on', on);
+    const number = li.querySelector('.pick > i, .pick > .eq');
+    if (!number) continue;
+    const sounding = on && !out.paused;
+    if (sounding === number.classList.contains('eq')) continue;
+    if (sounding) number.replaceWith(Object.assign(eqBars(), { number }));
+    else number.replaceWith(number.number ?? number);
+  }
+  for (const eq of bars) eq.classList.toggle('auto', !out.paused && (out === discord || !scene?.ready));
 }
 function drawSaved() {
   $('saved').replaceChildren(...(saved.length
@@ -475,16 +584,57 @@ function drawSaved() {
     : [node('p', { textContent: 'อัลบั้มที่กดหัวใจจะอยู่ตรงนี้' })]));
 }
 
+/** opens a page. The cover both pages share (card and album head) flies from one to the other. */
+let moving = Promise.resolve();
 function go() {
   if (location.hash.startsWith('#login=')) return void boot();
   const [, name = '', id = null] = location.hash.split('/');
   const to = { name: name in pages && (name !== 'album' || /^[\w-]+$/.test(id ?? '')) ? name : 'home', id };
+  const from = route;
   openFull(false);
   closeMenu();
-  route = to;
-  show();
-  $('main').scrollTop = 0;
+  const card = (x) => [...all(`#view a[href="#/album/${x}"] .cover`)].find((e) => { const r = e.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; });
+  const headCover = () => document.querySelector('#view .head .cover');
+  const change = () => {
+    places.set(`${from.name}/${from.id}`, $('main').scrollTop);
+    route = to;
+    show();
+    $('main').scrollTop = goingBack ? places.get(`${to.name}/${to.id}`) ?? 0 : 0;
+    goingBack = false;
+  };
+  if (!document.startViewTransition || still.matches || !arrived) {
+    arrived = true;
+    change();
+    enter();
+  } else {
+    const before = to.name === 'album' ? card(to.id) : from.name === 'album' ? headCover() : null;
+    if (before) before.style.viewTransitionName = 'art';
+    const t = document.startViewTransition(() => {
+      if (before) before.style.viewTransitionName = '';
+      change();
+      const after = before && (to.name === 'album' ? headCover() : card(from.id));
+      if (after) after.style.viewTransitionName = 'art';
+      if (!before || to.name === 'album') enter();
+    });
+    moving = t.finished.catch(() => {}).then(() => { for (const e of all('#view .cover')) e.style.viewTransitionName = ''; });
+  }
   if (to.name === 'search' && !found.q && matchMedia('(hover: hover)').matches) $('q').focus();
+}
+let arrived = false;
+let goingBack = false;
+const places = new Map(); // where each page was scrolled to
+addEventListener('popstate', () => { goingBack = true; });
+document.addEventListener('click', (e) => { if (e.target.closest('a[href^="#"]')) setTimeout(() => { goingBack = false; }); }, true);
+let entering;
+/** the covers and songs of a freshly opened page come in one after the other */
+function enter() {
+  const v = $('view');
+  for (const group of v.querySelectorAll('.shelf, .grid, .quick, .rows')) [...group.children].slice(0, 14).forEach((e, i) => e.style.setProperty('--i', i));
+  v.classList.remove('enter');
+  void v.offsetWidth;
+  v.classList.add('enter');
+  clearTimeout(entering);
+  entering = setTimeout(() => v.classList.remove('enter'), 1500);
 }
 addEventListener('hashchange', go);
 $('main').addEventListener('scroll', () => document.querySelector('header').classList.toggle('solid', $('main').scrollTop > 40), { passive: true });
@@ -501,7 +651,7 @@ function search() {
   const link = /^[a-z]+:\S/i.test(q);
   found = { q, songs: null, albums: link ? [] : null, title: null, note: link ? 'กำลังเปิดลิงก์' : 'กำลังค้นหาเพลง', albumNote: '' };
   if (link) filter = 'all';
-  const update = () => { if (turn === searching && route.name === 'search') show(); };
+  const update = () => { if (turn === searching && route.name === 'search') { show(); enter(); } };
   if (route.name === 'search') { show(); $('main').scrollTop = 0; } else location.hash = '#/search';
   api(`search?${new URLSearchParams({ q, source: $('source').value })}`).then((r) => {
     if (turn !== searching) return;
@@ -542,6 +692,10 @@ function openMenu(from, items, heading) {
   const r = from.getBoundingClientRect();
   m.style.left = `${Math.max(8, Math.min(innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth))}px`;
   m.style.top = `${r.bottom + 6 + m.offsetHeight > innerHeight - 8 ? Math.max(8, r.top - m.offsetHeight - 6) : r.bottom + 6}px`;
+  m.style.setProperty('--from', innerWidth < 860 ? '50% 100%' : `100% ${r.bottom + 6 + m.offsetHeight > innerHeight - 8 ? '100%' : '0'}`);
+  m.style.animation = 'none';
+  void m.offsetWidth;
+  m.style.animation = '';
   m.querySelector('button').focus({ preventScroll: true });
 }
 function closeMenu() {
@@ -558,9 +712,9 @@ $('menu').onkeydown = (e) => {
 };
 
 async function openAlbumOf(t) {
-  toast('กำลังหาอัลบั้มของเพลงนี้');
+  toast('กำลังหาอัลบั้มของเพลงนี้', 'disc');
   const { id } = await api(`album-of?${new URLSearchParams({ track: t.id })}`);
-  $('toast').classList.remove('show');
+  island.hush();
   openFull(false);
   location.hash = `#/album/${id}`;
 }
@@ -600,12 +754,20 @@ function draw() {
   const can = out === here || (!!discord.s?.together && !!c);
   const playing = !!c && !out.paused;
   document.title = playing ? `${c.title} – AnyaWave` : 'AnyaWave';
-  for (const e of all('[data-title]')) e.textContent = c?.title ?? 'ยังไม่ได้เลือกเพลง';
+  for (const e of all('[data-title]')) {
+    const text = c?.title ?? 'ยังไม่ได้เลือกเพลง';
+    if (e.textContent === text) continue;
+    e.textContent = text;
+    if (e.tagName === 'H1' && !still.matches) e.animate([{ opacity: 0, translate: `${direction * 40}px 0`, filter: 'blur(6px)' }, {}], { duration: 420, easing: 'cubic-bezier(.2,.9,.25,1)' });
+  }
   for (const e of all('[data-artist]')) e.textContent = out === discord && !discord.s?.together ? where() : c?.author ?? '';
   for (const e of all('[data-cover]')) fillCover(e, artOf(c));
   const act = (name, fn) => { for (const b of all(`[data-act="${name}"]`)) fn(b); };
   act('play', (b) => {
+    const was = b.dataset.on;
+    b.dataset.on = String(playing);
     use(b, playing ? 'pause' : 'play');
+    if (was && was !== b.dataset.on && !still.matches) b.querySelector('svg').animate([{ scale: 0.3, rotate: playing ? '-60deg' : '60deg', opacity: 0 }, { scale: 1.12, opacity: 1, offset: 0.6 }, { scale: 1, rotate: '0deg' }], { duration: 340, easing: 'ease-out' });
     b.ariaLabel = playing ? 'หยุดชั่วคราว' : 'เล่น';
     b.classList.toggle('busy', !!out.loading);
     b.disabled = !c || !can;
@@ -638,6 +800,8 @@ function draw() {
   $('queue-count').textContent = n;
   $('queue-count').hidden = !n;
   $('expand').disabled = !c;
+  $('full').classList.toggle('paused', !playing && !out.loading);
+  island.draw();
   if (!c) openFull(false);
   tick();
   if (route.name === 'queue' && shown !== queueKey()) show();
@@ -667,10 +831,11 @@ function tick() {
 }
 setInterval(() => { if (!out.paused) tick(); }, 250);
 
+const nudge = (b, x) => { if (!still.matches) b.querySelector('svg').animate([{}, { translate: `${x}px 0`, offset: 0.35 }, {}], { duration: 360, easing: 'ease-out' }); };
 const actions = {
   play: () => out.toggle(),
-  next: () => out.next(),
-  prev: () => out.previous(),
+  next: (b) => { direction = 1; nudge(b, 7); return out.next(); },
+  prev: (b) => { direction = -1; nudge(b, -7); return out.previous(); },
   shuffle: () => out.shuffle(),
   loop: () => out.setLoop({ off: 'queue', queue: 'track', track: 'off' }[out.loop]),
   mute: () => out.mute(),
@@ -698,23 +863,89 @@ for (const r of all('[data-range="volume"]')) {
   }, { passive: false });
 }
 
-function openFull(on) {
-  if ($('full').hidden !== on) return;
-  $('full').hidden = !on;
-  document.body.classList.toggle('opened', on);
+const spring = CSS.supports('transition-timing-function', 'linear(0, 1)') ? getComputedStyle(document.documentElement).getPropertyValue('--glide').trim() : 'cubic-bezier(.25, 1.1, .4, 1)';
+let closing = null;
+/** the way from the small cover `el` to the big one, as a transform of the big one */
+function shrunk(el) {
+  const a = el.getBoundingClientRect();
+  const b = $('stage').getBoundingClientRect();
+  return { translate: `${a.left + a.width / 2 - b.left - b.width / 2}px ${a.top + a.height / 2 - b.top - b.height / 2}px`, scale: a.width / b.width };
+}
+function openFull(on, from = $('expand').querySelector('.cover')) {
+  const full = $('full');
+  if (on ? !full.hidden && !closing : full.hidden || closing) return;
   if (scene) scene.open = on;
-  (on ? $('collapse') : $('expand')).focus({ preventScroll: true });
+  if (on) {
+    closing?.cancel();
+    closing = null;
+    island.note = null;
+    full.classList.remove('leaving');
+    full.hidden = false;
+    full.style.translate = '';
+    document.body.classList.add('opened');
+    if (!still.matches && from.offsetWidth) $('stage').animate([shrunk(from), { translate: '0 0', scale: 1 }], { duration: 640, easing: spring });
+    $('collapse').focus({ preventScroll: true });
+  } else {
+    document.body.classList.remove('opened');
+    const end = () => {
+      closing = null;
+      full.hidden = true;
+      full.classList.remove('leaving');
+      full.style.translate = '';
+      island.draw();
+    };
+    if (still.matches || !out.current) end();
+    else {
+      full.classList.add('leaving');
+      closing = $('stage').animate([{}, shrunk($('expand').querySelector('.cover'))], { duration: 360, easing: 'cubic-bezier(.4, 0, .15, 1)', fill: 'forwards' });
+      closing.finished.then(() => { closing?.cancel(); end(); }, () => {});
+    }
+    $('expand').focus({ preventScroll: true });
+  }
+  island.draw();
 }
 $('expand').onclick = () => openFull(true);
 $('collapse').onclick = () => openFull(false);
 $('to-queue').onclick = () => { openFull(false); location.hash = '#/queue'; };
-let pullFrom = null;
-$('full').addEventListener('touchstart', (e) => { pullFrom = e.target.closest('input, button') ? null : e.touches[0].clientY; }, { passive: true });
-$('full').addEventListener('touchend', (e) => { if (pullFrom !== null && e.changedTouches[0].clientY - pullFrom > 90) openFull(false); });
+
+let pull = null;
+$('full').addEventListener('touchstart', (e) => { pull = e.target.closest('input, button') ? null : { x: e.touches[0].clientX, y: e.touches[0].clientY, t: e.timeStamp, dx: 0, dy: 0 }; }, { passive: true });
+$('full').addEventListener('touchmove', (e) => {
+  if (!pull) return;
+  pull.dx = e.touches[0].clientX - pull.x;
+  pull.dy = e.touches[0].clientY - pull.y;
+  pull.way ??= Math.hypot(pull.dx, pull.dy) < 8 ? undefined : Math.abs(pull.dx) > Math.abs(pull.dy) ? 'x' : 'y';
+  $('full').classList.add('lift');
+  if (pull.way === 'y') $('full').style.translate = `0 ${Math.max(0, pull.dy)}px`;
+  if (pull.way === 'x') $('stage').style.translate = `${pull.dx * 0.55}px 0`;
+}, { passive: true });
+$('full').addEventListener('touchend', (e) => {
+  if (!pull) return;
+  const { way, dx, dy, t } = pull;
+  const fast = 1000 / Math.max(1, e.timeStamp - t);
+  pull = null;
+  $('full').classList.remove('lift');
+  if (way === 'y' && (dy > 130 || dy * fast > 500)) return openFull(false);
+  $('full').style.translate = '';
+  if (way !== 'x') return;
+  $('stage').animate([{ translate: `${dx * 0.55}px 0` }, { translate: '0 0' }], { duration: 560, easing: spring });
+  $('stage').style.translate = '';
+  const b = document.querySelector(`#full [data-act="${dx < 0 ? 'next' : 'prev'}"]`);
+  if ((Math.abs(dx) > 90 || Math.abs(dx) * fast > 450) && !b.disabled) b.click(); // a swipe over the cover changes the song
+});
+// with a mouse the cover leans towards the pointer
+$('stage').addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse' || still.matches) return;
+  const r = $('stage').getBoundingClientRect();
+  $('stage').style.setProperty('--ry', `${((e.clientX - r.left) / r.width - 0.5) * 14}deg`);
+  $('stage').style.setProperty('--rx', `${(0.5 - (e.clientY - r.top) / r.height) * 14}deg`);
+});
+$('stage').addEventListener('pointerleave', () => { $('stage').style.setProperty('--ry', '0deg'); $('stage').style.setProperty('--rx', '0deg'); });
 
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('menu').hidden) closeMenu();
+    else if (island.open) island.set(false);
     else if (!$('full').hidden) openFull(false);
     else e.target.blur?.();
     return;
@@ -756,7 +987,7 @@ async function boot() {
     try { await api('login', { token }); } catch (e) { problem = e.message; }
   }
   try { me = await api('me'); } catch (e) { problem = e.message; }
-  if (problem && me.canListen) toast(problem);
+  if (problem && me.canListen) toast(problem, 'alert');
   $('gate').hidden = me.canListen;
   document.body.classList.toggle('gated', !me.canListen);
   if (scene) scene.open = !me.canListen;
