@@ -1,10 +1,10 @@
-import http from 'node:http';
 import { ActivityType, Client, Events, GatewayIntentBits, REST, Routes } from 'discord.js';
 import { commandData, controlRows, Ctx, handleAutocomplete, handleCommand, handleComponent, nowPlayingEmbed } from './commands';
 import { config } from './config';
 import { AnyaWaveNode, NodeEvent, PlayerUpdateMsg } from './node';
 import { GuildPlayer, PlayerHost } from './player';
 import { errMsg } from './util';
+import { startWeb } from './web';
 
 const log = (msg: string): void => console.log(`[${new Date().toISOString()}] ${msg}`);
 
@@ -14,13 +14,12 @@ const players = new Map<string, GuildPlayer>();
 let node: AnyaWaveNode | null = null;
 let ctx: Ctx | null = null;
 
-// ------------------------------------------------------------------ tiny /health page (Render, UptimeRobot)
-http
-  .createServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end(`ok\nnode: ${node?.connected ? 'connected' : 'not connected'}\nplayers: ${players.size}\n`);
-  })
-  .listen(config.port, () => log(`health page on port ${config.port}`));
+// ------------------------------------------------------------------ web player + /health (Render, UptimeRobot)
+const web = startWeb({
+  ctx: () => ctx,
+  health: () => `ok\nnode: ${node?.connected ? 'connected' : 'not connected'}\nplayers: ${players.size}\n`,
+  log,
+});
 
 // ------------------------------------------------------------------ Discord helpers
 interface Sendable {
@@ -171,6 +170,7 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   log('shutting down: leaving voice channels');
+  web.close();
   await Promise.race([
     Promise.all([...players.values()].map((p) => p.destroy(true).catch(() => undefined))),
     new Promise((r) => setTimeout(r, 4000)),

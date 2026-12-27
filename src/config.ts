@@ -54,6 +54,11 @@ function source(raw: string | undefined): SourcePrefix {
   return (v in SOURCES ? v : 'scsearch') as SourcePrefix;
 }
 
+function webUrl(): string {
+  const raw = process.env.WEB_URL?.trim() || process.env.RENDER_EXTERNAL_URL?.trim() || process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
+  return raw ? normalizeUrl(raw) : `http://localhost:${int('PORT', 3000, 1, 65535)}`;
+}
+
 export const config = {
   token: required('DISCORD_TOKEN'),
   clientId: required('DISCORD_CLIENT_ID'),
@@ -68,4 +73,10 @@ export const config = {
   registerCommands: bool('REGISTER_COMMANDS', true),
   port: int('PORT', 3000, 1, 65535),
   maxPlaylistTracks: 200,
+  /** address of the web player: WEB_URL, or what the host says about itself */
+  webUrl: webUrl(),
+  /** true = anybody with the address may search and listen in the browser; Discord always needs /web */
+  webPublic: bool('WEB_PUBLIC', false),
+  webTier: ['efficient', 'high'].includes(process.env.WEB_QUALITY?.trim() ?? '') ? process.env.WEB_QUALITY!.trim() : 'high',
+  webCacheMb: int('WEB_CACHE_MB', 96, 16, 4096),
 };

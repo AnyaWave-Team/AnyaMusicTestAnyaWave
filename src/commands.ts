@@ -19,6 +19,7 @@ import type { AnyaWaveNode, Snapshot, Track } from './node';
 import { GuildPlayer, LoopMode, makeEntry } from './player';
 import { buildRadioIdentifier, CODECS, countryChoices, LANGUAGES, listChoices, TAGS } from './radio';
 import { antutuCommand, awCommand } from './antutu';
+import { loginLink } from './web';
 import { errMsg, fmtDuration, fmtTime, mdLabel, parseTime, playUrlOf, progressBar, trackLine, trackLink, truncate } from './util';
 
 const PURPLE = 0x7c3aed;
@@ -211,6 +212,10 @@ export const commandData = [
       .addBooleanOption((o) => o.setName('queue').setDescription('Add to the end of the queue instead of playing now')))
     .addSubcommand((s) => radioFilters(s.setName('search').setDescription('Search stations and pick one'))),
   antutuCommand,
+  new SlashCommandBuilder()
+    .setName('web')
+    .setDescription('Open the web player: search, listen in the browser, control this server')
+    .setDescriptionLocalizations({ th: 'เปิดเว็บเลือกเพลง: ค้นหา ฟังในเบราว์เซอร์ หรือสั่งเล่นในห้องเสียง' }),
   new SlashCommandBuilder().setName('help').setDescription('What this test bot can do'),
 ];
 
@@ -865,7 +870,7 @@ const hifiCmd: Handler = async (ctx, i) => {
 
 // ------------------------------------------------------------------ radio
 /** a live station never ends by itself: "play now" puts it first and skips to it. Returns the queue position (0 = started). */
-async function tuneIn(p: GuildPlayer, track: Track, userId: string, playNow: boolean): Promise<number> {
+export async function tuneIn(p: GuildPlayer, track: Track, userId: string, playNow: boolean): Promise<number> {
   const entry = makeEntry(track, userId);
   if (!playNow) return p.add([entry], 'end');
   const pos = await p.add([entry], 'next');
@@ -957,11 +962,26 @@ export async function handleAutocomplete(i: AutocompleteInteraction): Promise<vo
   await i.respond(choices.slice(0, 25));
 }
 
+const webCmd: Handler = async (_ctx, i) => {
+  const url = loginLink({ userId: i.user.id, guildId: i.guildId!, channelId: i.channelId });
+  if (url.startsWith('http://localhost')) {
+    // Discord refuses buttons that point to localhost
+    await i.reply({ content: `Open this on the computer the bot runs on (set \`WEB_URL\` when it is hosted):\n<${url}>`, flags: EPHEMERAL });
+    return;
+  }
+  await i.reply({
+    embeds: [infoEmbed('🌊 **Web player / เว็บเลือกเพลง**\nThe button signs you in as yourself. It works once, for 10 minutes: do not share it.\nปุ่มนี้เป็นของคุณคนเดียว ใช้ได้ครั้งเดียวภายใน 10 นาที อย่าส่งต่อ')],
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('เปิดเว็บ').setURL(url))],
+    flags: EPHEMERAL,
+  });
+};
+
 const help: Handler = async (_ctx, i) => {
   const e = new EmbedBuilder().setColor(PURPLE).setTitle('AnyaWave test bot')
     .setDescription('A bot made to test every AnyaWave feature.')
     .addFields(
       { name: 'Play', value: '`/play` takes Spotify, Apple Music, Deezer, Tidal, YouTube and SoundCloud links (tracks, albums, playlists) or search text. `/search` lets you pick.' },
+      { name: 'Web player', value: '`/web` gives you a personal link: search, listen in the browser, or play and control the queue here.' },
       { name: 'Search sources', value: 'SoundCloud `scsearch`, YouTube `ytsearch`, Apple Music `amsearch`, Deezer `dzsearch`, Tidal `tidalsearch`. Spotify `spsearch`, Audius, Bandcamp, QQ Music, JOOX, Mixcloud. Amazon Music: links only.' },
       { name: 'Radio', value: '`/radio play` tunes in to the most popular matching live station, `/radio search` lets you pick. Filter by country (Thai names work too), tag, language, format and bitrate. 50,000+ stations from Radio Browser, no DRM.' },
       { name: 'Queue', value: '`/queue` `/skip` `/previous` `/skipto` `/remove` `/clear` `/shuffle` `/loop` `/stop` `/leave`' },
@@ -976,7 +996,7 @@ const help: Handler = async (_ctx, i) => {
 
 const handlers: Record<string, Handler> = {
   play, search, nowplaying, pause, resume, skip, previous, stop, leave, queue, seek, volume, loop, shuffle,
-  remove, skipto, clear, move, undo, dedupe, fair, timeline, sleep: sleepCmd, snapshot: snapshotCmd, live, crossfade, filters: filtersCmd, node: nodeCmd, hifi: hifiCmd, radio, aw: awCommand, help,
+  remove, skipto, clear, move, undo, dedupe, fair, timeline, sleep: sleepCmd, snapshot: snapshotCmd, live, crossfade, filters: filtersCmd, node: nodeCmd, hifi: hifiCmd, radio, aw: awCommand, web: webCmd, help,
 };
 
 export async function handleCommand(ctx: Ctx, i: ChatInputCommandInteraction): Promise<void> {

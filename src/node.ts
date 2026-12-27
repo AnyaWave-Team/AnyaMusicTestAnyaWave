@@ -409,6 +409,29 @@ export class AnyaWaveNode extends EventEmitter {
     return Date.now() - t;
   }
 
+  /**
+   * AnyaWave: open /hifi/stream for the web player. The password travels in a header, so it never reaches a browser.
+   * All encoder slots taken (AW_HIFI_MAX) = 503: wait a little and try again.
+   */
+  async openAudio(url: string, tier: string, startSeconds: number, signal: AbortSignal): Promise<AsyncIterable<Uint8Array>> {
+    const q = new URLSearchParams({ url, tier });
+    if (startSeconds > 0) q.set('t', startSeconds.toFixed(3));
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(`${this.baseUrl}/hifi/stream?${q.toString()}`, { headers: { Authorization: this.password }, signal });
+      if (res.ok && res.body) return res.body as unknown as AsyncIterable<Uint8Array>;
+      const text = (await res.text()).slice(0, 200);
+      if (res.status === 503 && /busy/i.test(text)) {
+        if (attempt < 4) {
+          await new Promise((r) => setTimeout(r, 2000));
+          signal.throwIfAborted();
+          continue;
+        }
+        throw new NodeError(503, 'AnyaWave is encoding for other listeners right now. Try again in a moment.', 'busy');
+      }
+      throw new NodeError(res.status, `HTTP ${res.status}: ${text || res.statusText}`);
+    }
+  }
+
   /** AnyaWave: hi-fi stream URL. It contains the password: only show it to the owner, privately. */
   hifiStreamUrl(opts: { url: string; tier?: string; format?: string; startSeconds?: number; filters?: Record<string, unknown> }): string {
     const q = new URLSearchParams({ key: this.password, url: opts.url });
