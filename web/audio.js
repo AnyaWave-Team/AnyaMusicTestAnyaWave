@@ -23,6 +23,13 @@ export class Player extends EventTarget {
     this.live = false;
     this.wave = [];
     this.decoder = null;
+    this.level = 1;
+    // iPhones ignore el.volume (some report the new value for a moment first), so there the sound needs a detour
+    this.own = !/iP(hone|ad|od)/.test(navigator.userAgent) && !(/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const probe = new Audio();
+    probe.volume = 0.5;
+    setTimeout(() => { if (probe.volume !== 0.5) { this.own = false; this.volume = this.level; } }, 50);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.context?.resume(); });
     this.window = Float32Array.from({ length: FFT }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / FFT));
     for (const e of ['play', 'pause', 'playing', 'waiting', 'timeupdate', 'ended']) this.el.addEventListener(e, () => this.tell(e));
     this.el.addEventListener('error', () => {
@@ -34,6 +41,29 @@ export class Player extends EventTarget {
 
   get time() { return this.live ? 0 : this.el.currentTime; }
   get paused() { return this.el.paused; }
+
+  get volume() { return this.level; }
+
+  /** 0..1 as the ear hears it: loudness is not linear, and a plain slider does nothing until its last quarter */
+  set volume(v) {
+    this.level = v;
+    const g = v * v;
+    if (this.own) { this.el.volume = g; return; }
+    // at full volume the plain element is best: it survives a locked screen. And no detour before the first tap on play
+    if (!this.gain && (v >= 1 || !this.run)) return;
+    if (!this.gain) {
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* older iOS */ }
+      this.context = new (window.AudioContext ?? window.webkitAudioContext)();
+      this.gain = this.context.createGain();
+      this.gain.gain.value = g;
+      this.context.createMediaElementSource(this.el).connect(this.gain).connect(this.context.destination);
+    }
+    this.gain.gain.setTargetAtTime(g, this.context.currentTime, 0.015);
+    void this.context.resume();
+  }
+
+  get muted() { return this.el.muted; }
+  set muted(m) { this.el.muted = m; }
 
   /** call this inside the tap: phones only allow sound that a finger asked for */
   load(id, { live = false, length = 0 } = {}) {
@@ -59,6 +89,8 @@ export class Player extends EventTarget {
   }
 
   play() {
+    if (!this.own && this.level < 1) this.volume = this.level;
+    void this.context?.resume();
     this.el.play().catch((e) => {
       if (e.name === 'NotAllowedError') this.tell('blocked');
     });
